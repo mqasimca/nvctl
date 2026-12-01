@@ -4,7 +4,7 @@
 
 use crate::cli::args::{OutputFormat, PowerArgs, PowerCommands};
 use crate::cli::output::{Message, OutputWriter, PowerStatus};
-use crate::commands::selection::{resolve_gpu_uuids, select_gpu_indices, GpuSelector};
+use crate::commands::selection::{select_devices, select_gpu_uuids, GpuSelector};
 use crate::domain::PowerLimit;
 use crate::error::Result;
 use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
@@ -22,8 +22,7 @@ pub fn run_power(
     match &args.command {
         PowerCommands::Status => run_power_status(&manager, format, selector),
         PowerCommands::Limit { watts } => {
-            let indices = select_gpu_indices(&manager, selector)?;
-            let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+            let target_uuids = select_gpu_uuids(&manager, selector)?;
             let _mutation_guard = (!dry_run)
                 .then(|| GpuMutationGuard::acquire(&target_uuids, "power limit"))
                 .transpose()?;
@@ -37,11 +36,11 @@ fn run_power_status(
     format: OutputFormat,
     selector: &GpuSelector,
 ) -> Result<()> {
-    let indices = select_gpu_indices(manager, selector)?;
+    let devices = select_devices(manager, selector)?;
     let mut output = OutputWriter::new(format);
 
-    for idx in indices {
-        let device = manager.device_by_index(idx)?;
+    for device in devices {
+        let idx = device.index();
         let info = device.info()?;
 
         let usage = device.power_usage()?.as_watts();

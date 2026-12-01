@@ -15,6 +15,12 @@ use nvctl::nvml::traits::{GpuDevice, GpuManager};
 use nvctl::nvml::wrapper::NvmlManager;
 use std::time::Instant;
 
+#[derive(Debug, Clone, Default)]
+pub struct Discovery {
+    pub gpus: Vec<GpuState>,
+    pub errors: Vec<String>,
+}
+
 /// GPU monitoring service
 pub struct GpuMonitor {
     manager: Option<NvmlManager>,
@@ -33,61 +39,45 @@ impl GpuMonitor {
     }
 
     /// Get all detected GPUs
-    pub fn detect_gpus(&self) -> Vec<GpuState> {
-        let Some(ref manager) = self.manager else {
-            return Vec::new();
-        };
+    pub fn detect_gpus(&self) -> Result<Discovery, String> {
+        let manager = self.manager.as_ref().ok_or("NVML is unavailable")?;
+        Self::discover(manager)
+    }
 
-        let device_count = match manager.device_count() {
-            Ok(count) => count,
-            Err(error) => {
-                log::warn!("Failed to enumerate GPUs: {}", error);
-                return Vec::new();
-            }
-        };
-
-        // Get driver version once for all GPUs
+    fn discover(manager: &impl GpuManager) -> Result<Discovery, String> {
+        let count = manager.device_count().map_err(|e| e.to_string())?;
         let driver_version = manager.driver_version().ok();
-
-        (0..device_count)
-            .filter_map(|index| {
-                let device = match manager.device_by_index(index) {
-                    Ok(device) => device,
-                    Err(error) => {
-                        log::warn!("Skipping GPU {index}: failed to open device: {error}");
-                        return None;
-                    }
-                };
-                let state = (|| -> Result<GpuState, String> {
-                    let mut info = device.info().map_err(|error| error.to_string())?;
-                    if let Some(ref version) = driver_version {
-                        info = info.with_driver_version(version.clone());
-                    }
-
-                    let mut state = GpuState::new(info);
-                    state.thresholds = device
-                        .thermal_thresholds()
-                        .map_err(|error| error.to_string())?;
-                    state.power_constraints = match device.power_constraints() {
-                        Ok(constraints) => Some(constraints),
-                        Err(NvmlError::NotSupported(_)) => None,
-                        Err(error) => return Err(error.to_string()),
-                    };
-                    let snapshot = self.poll_device(&device)?;
-                    state.update_from_snapshot(snapshot);
-
-                    Ok(state)
-                })();
-
-                match state {
-                    Ok(state) => Some(state),
-                    Err(error) => {
-                        log::warn!("Skipping GPU with incomplete initial telemetry: {}", error);
-                        None
-                    }
+        let mut inventory = Discovery::default();
+        for index in 0..count {
+            let result = (|| -> Result<GpuState, String> {
+                let device = manager
+                    .device_by_index(index)
+                    .map_err(|error| error.to_string())?;
+                let mut info = device.info().map_err(|error| error.to_string())?;
+                if let Some(ref version) = driver_version {
+                    info = info.with_driver_version(version.clone());
                 }
-            })
-            .collect()
+
+                let mut state = GpuState::new(info);
+                state.thresholds = device
+                    .thermal_thresholds()
+                    .map_err(|error| error.to_string())?;
+                state.power_constraints = match device.power_constraints() {
+                    Ok(constraints) => Some(constraints),
+                    Err(NvmlError::NotSupported(_)) => None,
+                    Err(error) => return Err(error.to_string()),
+                };
+                let snapshot = Self::poll_device(&device)?;
+                state.update_from_snapshot(snapshot);
+
+                Ok(state)
+            })();
+            match result {
+                Ok(state) => inventory.gpus.push(state),
+                Err(error) => inventory.errors.push(format!("GPU {index}: {error}")),
+            }
+        }
+        Ok(inventory)
     }
 
     /// Poll current state for a GPU
@@ -100,7 +90,7 @@ impl GpuMonitor {
             .device_by_index(index)
             .map_err(|error| format!("Failed to open GPU {index}: {error}"))?;
 
-        self.poll_device(&device)
+        Self::poll_device(&device)
     }
 
     /// Poll a physical GPU by its stable UUID.
@@ -113,22 +103,23 @@ impl GpuMonitor {
             .device_by_uuid(gpu_uuid)
             .map_err(|error| format!("Failed to open GPU {gpu_uuid}: {error}"))?;
 
-        self.poll_device(&device)
+        Self::poll_device(&device)
     }
 
-    fn poll_device<D: GpuDevice>(&self, device: &D) -> Result<GpuStateSnapshot, String> {
+    pub(crate) fn poll_device<D: GpuDevice>(device: &D) -> Result<GpuStateSnapshot, String> {
         let index = device.index();
 
         let metric_error = |metric: &str, error: NvmlError| {
             format!("Failed to read {metric} for GPU {index}: {error}")
         };
         let name = device.name().map_err(|error| metric_error("name", error))?;
-        let temperature = device
-            .temperature()
-            .map_err(|error| metric_error("temperature", error))?;
-        let power_usage = device
-            .power_usage()
-            .map_err(|error| metric_error("power usage", error))?;
+        let nvctl::services::telemetry::Telemetry {
+            temperature,
+            power_usage,
+            utilization,
+            fan_speeds,
+        } = nvctl::services::telemetry::Telemetry::read(device)
+            .map_err(|error| metric_error("telemetry", error))?;
         let power_limit = device
             .power_limit()
             .map_err(|error| metric_error("power limit", error))?;
@@ -138,9 +129,6 @@ impl GpuMonitor {
         let mem_clock = device
             .clock_speed(ClockType::Memory)
             .map_err(|error| metric_error("memory clock", error))?;
-        let utilization = device
-            .utilization()
-            .map_err(|error| metric_error("utilization", error))?;
         let memory_info = device
             .memory_info()
             .map_err(|error| metric_error("memory usage", error))?;
@@ -148,18 +136,8 @@ impl GpuMonitor {
             .performance_state()
             .map_err(|error| metric_error("performance state", error))?;
 
-        let mut fan_speeds = Vec::new();
-        let mut fan_policies = Vec::new();
-
-        let fan_count = device
-            .fan_count()
-            .map_err(|error| metric_error("fan count", error))?;
-        for i in 0..fan_count {
-            fan_speeds.push(
-                device
-                    .fan_speed(i)
-                    .map_err(|error| metric_error(&format!("fan {i} speed"), error))?,
-            );
+        let mut fan_policies = Vec::with_capacity(fan_speeds.len());
+        for i in 0..fan_speeds.len() as u32 {
             fan_policies.push(match device.fan_policy(i) {
                 Ok(policy) => Some(policy),
                 Err(NvmlError::NotSupported(_)) => None,

@@ -152,7 +152,7 @@ fn view_multi_gpu_summary(
         ),
         view_summary_stat(
             "Total Power",
-            &format!("{}W", summary.total_power),
+            &format!("{:.1}W", summary.total_power),
             colors::ACCENT_GREEN
         ),
     ]
@@ -250,9 +250,15 @@ fn view_mini_gpu_card(gpu: &GpuState, is_selected: bool, index: usize) -> Elemen
         .size(font_size::SM)
         .color(colors::TEXT_MUTED);
 
-    let card_content = column![name, temp, fan, power]
-        .spacing(spacing::XS)
-        .align_x(Alignment::Center);
+    let mut readings = column![name, temp, fan, power];
+    if let Some(age) = gpu.stale_age_seconds(std::time::Instant::now()) {
+        readings = readings.push(
+            text(format!("Last sample {age} s ago"))
+                .size(font_size::SM)
+                .color(colors::ACCENT_ORANGE),
+        );
+    }
+    let card_content = readings.spacing(spacing::XS).align_x(Alignment::Center);
 
     button(card_content)
         .on_press(Message::GpuSelected(index))
@@ -339,7 +345,18 @@ fn view_gpu_dashboard<'a>(_state: &'a AppState, gpu: &'a GpuState) -> Element<'a
     // Temperature history graph
     let history = view_temp_history(gpu);
 
-    column![gpu_card, metrics, vram, stats, history]
+    let mut content = column![gpu_card];
+    if let Some(age) = gpu.stale_age_seconds(std::time::Instant::now()) {
+        content = content.push(
+            text(format!("Telemetry unavailable · last sample {age} s ago"))
+                .color(colors::ACCENT_ORANGE),
+        );
+    }
+    content
+        .push(metrics)
+        .push(vram)
+        .push(stats)
+        .push(history)
         .spacing(spacing::LG)
         .width(Length::Fill)
         .into()
@@ -400,7 +417,7 @@ fn view_temp_history(gpu: &GpuState) -> Element<'_, Message> {
     )
     .range(0.0, power_max);
 
-    let graph = MultiSeriesGraph::new("Performance History")
+    let graph = MultiSeriesGraph::new("Performance History", &gpu.sample_times)
         .add_series(temp_series)
         .add_series(util_series)
         .add_series(power_series);

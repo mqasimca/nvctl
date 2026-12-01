@@ -105,6 +105,7 @@ impl FanCurvePoint {
 /// Points are sorted by temperature in ascending order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FanCurve {
+    hysteresis_celsius: u8,
     /// Curve points sorted by temperature
     points: Vec<FanCurvePoint>,
     /// Default speed when temperature is below the first point
@@ -150,6 +151,7 @@ impl FanCurve {
         }
 
         Ok(Self {
+            hysteresis_celsius: 0,
             points,
             default_speed,
         })
@@ -175,6 +177,35 @@ impl FanCurve {
         result
     }
 
+    /// Hold previously reached steps until the temperature falls below their downward margin.
+    pub fn with_hysteresis(mut self, celsius: u8) -> Self {
+        self.hysteresis_celsius = celsius;
+        self
+    }
+
+    pub fn hysteresis_celsius(&self) -> u8 {
+        self.hysteresis_celsius
+    }
+
+    pub fn controlled_speed(&self, temp: i32, current: FanSpeed) -> FanSpeed {
+        let rising = self.speed_for_temperature(temp);
+        if self.hysteresis_celsius == 0 || current <= rising {
+            return rising;
+        }
+        let upper = temp.saturating_add(i32::from(self.hysteresis_celsius));
+        self.points
+            .iter()
+            .rev()
+            .find(|point| point.temperature <= upper && point.speed <= current)
+            .map_or(rising, |point| point.speed.max(rising))
+    }
+
+    /// Revalidate edited points while retaining the curve settings.
+    pub fn with_points(&self, points: Vec<FanCurvePoint>) -> Result<Self, DomainError> {
+        Self::new(points, self.default_speed)
+            .map(|curve| curve.with_hysteresis(self.hysteresis_celsius))
+    }
+
     /// Get the curve points
     pub fn points(&self) -> &[FanCurvePoint] {
         &self.points
@@ -188,6 +219,7 @@ impl FanCurve {
     /// Create a default fan curve
     pub fn default_curve() -> Self {
         Self {
+            hysteresis_celsius: 0,
             points: vec![
                 FanCurvePoint::new(40, FanSpeed::new_unchecked(30)),
                 FanCurvePoint::new(60, FanSpeed::new_unchecked(50)),
@@ -201,6 +233,8 @@ impl FanCurve {
 
 #[derive(Deserialize)]
 struct FanCurveRepresentation {
+    #[serde(default)]
+    hysteresis_celsius: u8,
     points: Vec<FanCurvePoint>,
     default_speed: FanSpeed,
 }
@@ -211,7 +245,9 @@ impl<'de> Deserialize<'de> for FanCurve {
         D: Deserializer<'de>,
     {
         let representation = FanCurveRepresentation::deserialize(deserializer)?;
-        Self::new(representation.points, representation.default_speed).map_err(D::Error::custom)
+        Self::new(representation.points, representation.default_speed)
+            .map(|curve| curve.with_hysteresis(representation.hysteresis_celsius))
+            .map_err(D::Error::custom)
     }
 }
 
@@ -347,6 +383,40 @@ impl fmt::Display for FanPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hysteresis_only_delays_falling_steps_and_survives_edits_and_serialization() {
+        let curve = FanCurve::default().with_hysteresis(3);
+        let speed = FanSpeed::from_percentage_clamped;
+        for (temp, current, expected) in [
+            (75, 30, 80),
+            (74, 80, 80),
+            (72, 80, 80),
+            (71, 80, 50),
+            (72, 65, 50),
+            (20, 100, 30),
+            (i32::MAX, 100, 100),
+        ] {
+            assert_eq!(
+                curve.controlled_speed(temp, speed(current)),
+                speed(expected)
+            );
+        }
+        let edited = curve.with_points(curve.points().to_vec()).unwrap();
+        assert_eq!(edited, curve);
+        let mut json = serde_json::to_value(&edited).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FanCurve>(json.clone()).unwrap(),
+            curve
+        );
+        json.as_object_mut().unwrap().remove("hysteresis_celsius");
+        assert_eq!(
+            serde_json::from_value::<FanCurve>(json)
+                .unwrap()
+                .controlled_speed(74, speed(80)),
+            speed(50)
+        );
+    }
 
     #[test]
     fn test_fan_speed_valid() {

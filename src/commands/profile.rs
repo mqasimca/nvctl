@@ -2,17 +2,16 @@
 
 use crate::cli::args::{OutputFormat, ProfileArgs, ProfileCommands};
 use crate::cli::output::{print_output, TableDisplay};
-use crate::commands::runtime::install_shutdown_handler;
-use crate::commands::selection::{resolve_gpu_uuids, select_gpu_indices, GpuSelector};
+use crate::commands::runtime::{install_shutdown_handler, wait_while_running};
+use crate::commands::selection::{select_gpu_uuids, GpuSelector};
 use crate::config::Config;
 use crate::error::{ConfigError, Result};
 use crate::nvml::NvmlManager;
 use crate::profiles::{GpuSettings, Profile, ProfileCatalog};
 use crate::services::{GpuMutationGuard, ProfileController};
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 /// Execute a saved profile command.
 pub fn run_profile(
@@ -97,8 +96,7 @@ fn run_profile_session(
 
     let profile = find_profile(catalog, name)?;
     let manager = NvmlManager::new()?;
-    let indices = select_gpu_indices(&manager, selector)?;
-    let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+    let target_uuids = select_gpu_uuids(&manager, selector)?;
     let _mutation_guard = if dry_run {
         None
     } else {
@@ -157,19 +155,6 @@ fn run_profile_session(
         }
     }
     Ok(())
-}
-
-pub(crate) fn wait_while_running(running: &AtomicBool, duration: Duration) {
-    let Some(deadline) = Instant::now().checked_add(duration) else {
-        return;
-    };
-    while running.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        thread::sleep((deadline - now).min(Duration::from_millis(100)));
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]

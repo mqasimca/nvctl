@@ -143,6 +143,8 @@ pub struct GpuConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FanConfig {
+    /// Downward fan-curve margin in degrees Celsius.
+    pub hysteresis_celsius: u8,
     /// Default fan speed percentage
     pub default_speed: u8,
     /// Fan curve points
@@ -152,6 +154,7 @@ pub struct FanConfig {
 impl Default for FanConfig {
     fn default() -> Self {
         Self {
+            hysteresis_celsius: 0,
             default_speed: 30,
             curve: vec![
                 FanCurvePointConfig {
@@ -190,6 +193,7 @@ impl FanConfig {
             .collect();
 
         FanCurve::new(points?, default_speed)
+            .map(|curve| curve.with_hysteresis(self.hysteresis_celsius))
     }
 }
 

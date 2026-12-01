@@ -44,6 +44,11 @@ impl PowerLimit {
         self.0 / 1000
     }
 
+    /// Watts including the fractional part reported by NVML.
+    pub fn as_watts_f64(self) -> f64 {
+        f64::from(self.0) / 1000.0
+    }
+
     /// Get the power limit in milliwatts
     #[inline]
     pub const fn as_milliwatts(&self) -> u32 {

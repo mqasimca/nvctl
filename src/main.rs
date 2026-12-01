@@ -72,6 +72,22 @@ fn run(cli: &Cli, config: &Config) -> Result<(), AppError> {
     match &cli.command {
         Commands::List => run_list(cli.format),
 
+        Commands::Watch { interval, count } => {
+            nvctl::commands::watch::run_watch(*interval, *count, cli.format, &selector)
+        }
+
+        Commands::Measure { duration } => {
+            nvctl::commands::measure::run_measure(*duration, cli.format, &selector)
+        }
+        Commands::Events { json } => {
+            let format = if *json {
+                nvctl::cli::args::OutputFormat::Json
+            } else {
+                cli.format
+            };
+            nvctl::commands::events::run_events(format, &selector)
+        }
+
         Commands::Info(args) => run_info(args, cli.format, &selector),
 
         Commands::Fan(args) => run_fan(args, cli.format, &selector, config.general.dry_run),

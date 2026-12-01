@@ -54,6 +54,30 @@ pub enum Commands {
     /// Show GPU information
     Info(InfoArgs),
 
+    /// Stream read-only GPU telemetry (use --format json for JSON Lines)
+    Watch {
+        /// Seconds between sampling rounds
+        #[arg(long, default_value = "1")]
+        interval: std::num::NonZeroU32,
+        /// Stop after this many rounds across all selected GPUs
+        #[arg(long)]
+        count: Option<std::num::NonZeroU64>,
+    },
+
+    /// Measure whole-GPU energy and time spent at clock limits
+    Measure {
+        /// Measurement duration in seconds
+        #[arg(long)]
+        duration: std::num::NonZeroU32,
+    },
+
+    /// Monitor live NVIDIA Xid fault events until interrupted
+    Events {
+        /// Emit one JSON object per event
+        #[arg(long, conflicts_with = "format")]
+        json: bool,
+    },
+
     /// Control fan settings
     Fan(FanArgs),
 

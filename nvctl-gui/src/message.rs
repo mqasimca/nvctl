@@ -36,6 +36,8 @@ pub enum Message {
     // === Polling & Updates ===
     /// Periodic tick for GPU polling
     Tick(Instant),
+    PollFinished(String, Result<Box<GpuStateSnapshot>, String>),
+    DiscoveryFinished(Result<crate::services::Discovery, String>),
 
     /// Main application window opened.
     WindowOpened(iced::window::Id),
@@ -181,8 +183,14 @@ pub enum FanControlMessage {
     /// Select which fan's curve to edit
     SelectCurveFan(usize),
 
+    HysteresisChanged(u8),
+
     /// Move a point on the fan curve (operates on selected fan)
-    CurvePointMoved { index: usize, temp: i32, speed: u8 },
+    CurvePointMoved {
+        index: usize,
+        temp: i32,
+        speed: u8,
+    },
 
     /// Add a point to the fan curve (operates on selected fan)
     CurvePointAdded(i32, u8),

@@ -4,7 +4,7 @@
 
 use crate::cli::args::{FanArgs, FanCommands, FanPolicyArg, OutputFormat};
 use crate::cli::output::{FanInfo, FanStatus, Message, OutputWriter};
-use crate::commands::selection::{resolve_gpu_uuids, select_gpu_indices, GpuSelector};
+use crate::commands::selection::{select_devices, select_gpu_uuids, GpuSelector};
 use crate::domain::{FanPolicy, FanSpeed};
 use crate::error::{NvmlError, Result};
 use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
@@ -22,16 +22,14 @@ pub fn run_fan(
     match &args.command {
         FanCommands::Status => run_fan_status(&manager, format, selector),
         FanCommands::Policy { policy } => {
-            let indices = select_gpu_indices(&manager, selector)?;
-            let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+            let target_uuids = select_gpu_uuids(&manager, selector)?;
             let _mutation_guard = (!dry_run)
                 .then(|| GpuMutationGuard::acquire(&target_uuids, "fan policy"))
                 .transpose()?;
             run_fan_policy(&manager, *policy, format, &target_uuids, dry_run)
         }
         FanCommands::Speed { speed, fan_index } => {
-            let indices = select_gpu_indices(&manager, selector)?;
-            let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+            let target_uuids = select_gpu_uuids(&manager, selector)?;
             let _mutation_guard = (!dry_run)
                 .then(|| GpuMutationGuard::acquire(&target_uuids, "fan speed"))
                 .transpose()?;
@@ -45,11 +43,11 @@ fn run_fan_status(
     format: OutputFormat,
     selector: &GpuSelector,
 ) -> Result<()> {
-    let indices = select_gpu_indices(manager, selector)?;
+    let devices = select_devices(manager, selector)?;
     let mut output = OutputWriter::new(format);
 
-    for idx in indices {
-        let device = manager.device_by_index(idx)?;
+    for device in devices {
+        let idx = device.index();
         let info = device.info()?;
         let fan_count = device.fan_count()?;
 

@@ -9,7 +9,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::mouse;
 use iced::widget::canvas::{self, event, Event, Frame, Geometry, Path, Stroke, Text};
 use iced::{Point, Rectangle, Renderer, Theme};
-use nvctl::domain::FanCurve;
+use nvctl::domain::{FanCurve, FanSpeed};
 
 /// Radius for hit detection on points
 const POINT_HIT_RADIUS: f32 = 15.0;
@@ -21,7 +21,7 @@ const POINT_INNER_RADIUS: f32 = 6.0;
 /// Fan curve editor widget
 pub struct FanCurveEditor {
     curve: FanCurve,
-    current_temp: Option<i32>,
+    operating_point: Option<(i32, FanSpeed)>,
 }
 
 /// State for the fan curve editor (tracks interaction)
@@ -42,13 +42,13 @@ impl FanCurveEditor {
     pub fn new(curve: FanCurve) -> Self {
         Self {
             curve,
-            current_temp: None,
+            operating_point: None,
         }
     }
 
     /// Set the current temperature indicator
-    pub fn with_current_temp(mut self, temp: i32) -> Self {
-        self.current_temp = Some(temp);
+    pub fn with_operating_point(mut self, temp: i32, speed: Option<FanSpeed>) -> Self {
+        self.operating_point = speed.map(|speed| (temp, speed));
         self
     }
 
@@ -372,9 +372,8 @@ impl canvas::Program<Message> for FanCurveEditor {
         }
 
         // Draw current temperature indicator
-        if let Some(temp) = self.current_temp {
+        if let Some((temp, current_speed)) = self.operating_point {
             let x = Self::temp_to_x(temp, &bounds);
-            let current_speed = self.curve.speed_for_temperature(temp);
             let y = Self::speed_to_y(current_speed.as_percentage(), &bounds);
 
             // Vertical line at current temp
@@ -714,7 +713,14 @@ mod tests {
     fn test_fan_curve_editor_creation() {
         let curve = FanCurve::default();
         let editor = FanCurveEditor::new(curve);
-        assert!(editor.current_temp.is_none());
+        assert!(editor.operating_point.is_none());
+        let held = FanSpeed::new(80).unwrap();
+        let editor = editor.with_operating_point(74, Some(held));
+        assert_eq!(editor.operating_point, Some((74, held)));
+        assert!(editor
+            .with_operating_point(74, None)
+            .operating_point
+            .is_none());
     }
 
     #[test]

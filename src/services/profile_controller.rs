@@ -180,9 +180,9 @@ impl<'manager, M: GpuManager> ProfileController<'manager, M> {
                 if !enabled {
                     continue;
                 }
-                let target = curve.speed_for_temperature(temperature.as_celsius());
                 let current = device.fan_speed(fan_index as u32)?;
-                if current == target {
+                let target = curve.controlled_speed(temperature.as_celsius(), current);
+                if current == target && device.fan_policy(fan_index as u32)? == FanPolicy::Manual {
                     continue;
                 }
                 actions.push(format!(
@@ -443,7 +443,10 @@ fn reconcile_device<D: GpuDevice>(
                     baseline.uuid
                 ))
             })?;
-            let target = curve.speed_for_temperature(current_temperature.as_celsius());
+            let target = curve.controlled_speed(
+                current_temperature.as_celsius(),
+                current.fans[fan_index].speed,
+            );
             reconcile_fan_manual(
                 device,
                 &baseline.uuid,
@@ -736,6 +739,29 @@ mod tests {
     }
 
     #[test]
+    fn tick_reclaims_manual_policy_even_when_the_speed_matches() {
+        let manager = MockManager::new(1);
+        let mut device = manager.device_by_index(0).unwrap();
+        let mut controller = ProfileController::new(&manager, &[0], false).unwrap();
+        let profile = Profile::new("test").with_gpu_settings(
+            "default",
+            GpuSettings::new().with_fan_curve(FanCurve::default()),
+        );
+        controller.apply_profile(&profile).unwrap();
+        device.set_fan_policy(0, FanPolicy::Auto).unwrap();
+        assert_eq!(
+            controller.tick_fan_curves(&profile).unwrap().actions.len(),
+            1
+        );
+        assert_eq!(device.fan_policy(0).unwrap(), FanPolicy::Manual);
+        assert!(controller
+            .tick_fan_curves(&profile)
+            .unwrap()
+            .actions
+            .is_empty());
+    }
+
+    #[test]
     fn fan_curve_tick_tracks_temperature_changes() {
         let manager = MockManager::new(1);
         let curve = FanCurve::new(
@@ -745,7 +771,8 @@ mod tests {
             ],
             FanSpeed::new(30).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+        .with_hysteresis(3);
         let profile = Profile::new("Dynamic")
             .with_gpu_settings("default", GpuSettings::new().with_fan_curve(curve));
         let mut controller = ProfileController::new(&manager, &[0], false).unwrap();
@@ -754,6 +781,11 @@ mod tests {
         device.set_temperature(Temperature::new(75));
         controller.tick_fan_curves(&profile).unwrap();
         assert_eq!(device.fan_speed(0).unwrap().as_percentage(), 90);
+        for (temp, expected) in [(69, 90), (66, 40)] {
+            device.set_temperature(Temperature::new(temp));
+            controller.tick_fan_curves(&profile).unwrap();
+            assert_eq!(device.fan_speed(0).unwrap().as_percentage(), expected);
+        }
     }
 
     #[test]

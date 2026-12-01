@@ -9,6 +9,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
 use iced::{mouse, Color, Point, Rectangle, Renderer, Theme};
 use std::collections::VecDeque;
+use std::time::Instant;
 
 /// A single data series with its styling
 pub struct DataSeries<'a> {
@@ -62,15 +63,37 @@ impl<'a> DataSeries<'a> {
 pub struct MultiSeriesGraph<'a> {
     series: Vec<DataSeries<'a>>,
     title: &'a str,
+    times: &'a VecDeque<Instant>,
 }
 
 impl<'a> MultiSeriesGraph<'a> {
     /// Create a new multi-series graph
-    pub fn new(title: &'a str) -> Self {
+    pub fn new(title: &'a str, times: &'a VecDeque<Instant>) -> Self {
         Self {
             series: Vec::new(),
             title,
+            times,
         }
+    }
+
+    fn span_seconds(&self) -> f32 {
+        self.times
+            .front()
+            .zip(self.times.back())
+            .map_or(0.0, |(first, last)| {
+                last.duration_since(*first).as_secs_f32()
+            })
+    }
+
+    fn time_fraction(&self, index: usize) -> f32 {
+        let span = self.span_seconds();
+        if span == 0.0 {
+            return 1.0;
+        }
+        self.times[index]
+            .duration_since(self.times[0])
+            .as_secs_f32()
+            / span
     }
 
     /// Add a data series
@@ -193,22 +216,19 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
         // DATA SERIES - Draw each series
         // ═══════════════════════════════════════════════════════════════════════
         for series in &self.series {
-            if series.data.len() >= 2 {
-                let points = series.data.len();
-                let x_step = graph_width / (points - 1).max(1) as f32;
-
+            if series.data.len() >= 2 && series.data.len() == self.times.len() {
                 // Gradient fill under the line
                 let fill_path = Path::new(|builder| {
                     builder.move_to(Point::new(margin_left, margin_top + graph_height));
 
                     for (i, &value) in series.data.iter().enumerate() {
-                        let x = margin_left + i as f32 * x_step;
+                        let x = margin_left + self.time_fraction(i) * graph_width;
                         let normalized = series.normalize(value);
                         let y = margin_top + graph_height * (1.0 - normalized);
                         builder.line_to(Point::new(x, y));
                     }
 
-                    let last_x = margin_left + (points - 1) as f32 * x_step;
+                    let last_x = margin_left + graph_width;
                     builder.line_to(Point::new(last_x, margin_top + graph_height));
                     builder.close();
                 });
@@ -218,7 +238,7 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
                 // Main data line
                 let line = Path::new(|builder| {
                     for (i, &value) in series.data.iter().enumerate() {
-                        let x = margin_left + i as f32 * x_step;
+                        let x = margin_left + self.time_fraction(i) * graph_width;
                         let normalized = series.normalize(value);
                         let y = margin_top + graph_height * (1.0 - normalized);
 
@@ -252,7 +272,7 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
 
                 // Current value marker (glowing dot)
                 if let Some(&current) = series.data.back() {
-                    let x = margin_left + (points - 1) as f32 * x_step;
+                    let x = margin_left + graph_width;
                     let normalized = series.normalize(current);
                     let y = margin_top + graph_height * (1.0 - normalized);
 
@@ -275,7 +295,7 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
         // TIME AXIS LABELS
         // ═══════════════════════════════════════════════════════════════════════
         frame.fill_text(Text {
-            content: "5 min".to_string(),
+            content: format!("{:.1} s", self.span_seconds()),
             position: Point::new(margin_left, bounds.height - 8.0),
             color: colors::TEXT_MUTED,
             size: 9.0.into(),
@@ -285,7 +305,7 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
         });
 
         frame.fill_text(Text {
-            content: "now".to_string(),
+            content: "latest".to_string(),
             position: Point::new(bounds.width - margin_right, bounds.height - 8.0),
             color: colors::TEXT_MUTED,
             size: 9.0.into(),
@@ -315,6 +335,21 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_determine_axis_and_irregular_sample_positions() {
+        let now = Instant::now();
+        let times = VecDeque::from([
+            now,
+            now + std::time::Duration::from_millis(250),
+            now + std::time::Duration::from_secs(5),
+        ]);
+        let graph = MultiSeriesGraph::new("", &times);
+        assert_eq!(graph.span_seconds(), 5.0);
+        assert!((graph.time_fraction(1) - 0.05).abs() < 0.0001);
+        let equal = VecDeque::from([now, now]);
+        assert_eq!(MultiSeriesGraph::new("", &equal).time_fraction(0), 1.0);
+    }
 
     #[test]
     fn test_data_series_creation() {
@@ -347,7 +382,8 @@ mod tests {
     fn test_multi_series_graph_creation() {
         let data = VecDeque::from([50.0]);
         let series = DataSeries::new(&data, "Test", "%", colors::ACCENT_CYAN);
-        let graph = MultiSeriesGraph::new("Performance").add_series(series);
+        let times = VecDeque::from([Instant::now()]);
+        let graph = MultiSeriesGraph::new("Performance", &times).add_series(series);
         assert_eq!(graph.title, "Performance");
         assert_eq!(graph.series.len(), 1);
     }

@@ -63,7 +63,7 @@ fn move_curve_point(
         FanSpeed::from_percentage_clamped(speed.clamp(min_speed, max_speed)),
     );
 
-    FanCurve::new(points, curve.default_speed()).map_err(|error| error.to_string())
+    curve.with_points(points).map_err(|error| error.to_string())
 }
 
 fn add_curve_point(
@@ -96,9 +96,18 @@ fn add_curve_point(
         FanCurvePoint::new(temperature, FanSpeed::from_percentage_clamped(speed)),
     );
 
-    FanCurve::new(points, curve.default_speed())
+    curve
+        .with_points(points)
         .map(|curve| (curve, temperature, speed))
         .map_err(|error| error.to_string())
+}
+
+async fn read_in_background<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Main application
@@ -107,7 +116,10 @@ pub struct NvctlGui {
     state: AppState,
 
     /// GPU monitoring service
-    monitor: GpuMonitor,
+    monitor: Arc<GpuMonitor>,
+    pending_polls: std::collections::HashMap<String, std::time::Instant>,
+    refresh_started: Option<std::time::Instant>,
+    last_mutation: Option<std::time::Instant>,
 
     /// Profile management service
     profile_service: ProfileService,
@@ -131,8 +143,14 @@ pub struct NvctlGui {
 impl NvctlGui {
     /// Create a new application instance
     pub fn new() -> (Self, Task<Message>) {
-        let monitor = GpuMonitor::new();
-        let gpus = monitor.detect_gpus();
+        let monitor = Arc::new(GpuMonitor::new());
+        let (gpus, discovery_error) = match monitor.detect_gpus() {
+            Ok(inventory) => (
+                inventory.gpus,
+                (!inventory.errors.is_empty()).then(|| inventory.errors.join("; ")),
+            ),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let profile_service = ProfileService::new();
 
         // Never overwrite a malformed user config with defaults.
@@ -191,6 +209,8 @@ impl NvctlGui {
             state.set_notification(Notification::warning(
                 "NVML is not available; GPU telemetry and controls are disabled.",
             ));
+        } else if let Some(error) = discovery_error {
+            state.set_notification(Notification::warning(error));
         } else if state.gpus.is_empty() {
             state.set_notification(Notification::error(
                 "No GPUs with complete telemetry were detected",
@@ -220,7 +240,6 @@ impl NvctlGui {
                         );
                         continue;
                     };
-                    let gpu_index = gpu.index;
                     let fan_count = gpu.fan_speeds.len();
                     if curve_config.fan_index as usize >= fan_count {
                         log::warn!(
@@ -232,7 +251,7 @@ impl NvctlGui {
                     }
 
                     state.set_gpu_editor_curve(
-                        gpu_index,
+                        &curve_config.gpu_uuid,
                         fan_count,
                         curve_config.fan_index as usize,
                         curve_config.curve.clone(),
@@ -260,6 +279,9 @@ impl NvctlGui {
         let app = Self {
             state,
             monitor,
+            pending_polls: Default::default(),
+            refresh_started: None,
+            last_mutation: None,
             profile_service,
             tray,
             window_id: None,
@@ -337,9 +359,9 @@ impl NvctlGui {
         }
         drop(daemon);
 
-        for (gpu_index, _, fan_count, fan_index, curve, enabled) in updates {
+        for (_, gpu_uuid, fan_count, fan_index, curve, enabled) in updates {
             self.state.set_gpu_editor_curve(
-                *gpu_index,
+                gpu_uuid,
                 *fan_count,
                 *fan_index,
                 curve.clone(),
@@ -371,8 +393,8 @@ impl NvctlGui {
             .get(name)
             .cloned()
             .ok_or_else(|| format!("Profile '{}' no longer exists", name))?;
-        let gpu_indices = self.state.target_gpu_indices();
-        if gpu_indices.is_empty() {
+        let gpu_uuids = self.state.target_gpu_uuids();
+        if gpu_uuids.is_empty() {
             return Err("No GPU selected".to_string());
         }
 
@@ -381,7 +403,7 @@ impl NvctlGui {
             .state
             .gpus
             .iter()
-            .filter(|gpu| gpu_indices.contains(&gpu.index))
+            .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
         {
             let settings = profile
                 .gpu_settings
@@ -585,7 +607,7 @@ impl NvctlGui {
             return Err(format!("Failed to apply profile fan curves: {}", error));
         }
 
-        for (gpu_index, gpu_uuid, _, _, _, settings) in targets {
+        for (_, gpu_uuid, _, _, _, settings) in targets {
             if settings.apply_power_limit {
                 if let Some(limit) = settings.power_limit {
                     if let Some(gpu) = self
@@ -597,7 +619,7 @@ impl NvctlGui {
                         gpu.power_limit = limit;
                     }
                 }
-                self.state.set_gpu_pending_power(gpu_index, None);
+                self.state.set_gpu_pending_power(&gpu_uuid, None);
             }
         }
 
@@ -608,6 +630,24 @@ impl NvctlGui {
 
     /// Update application state based on a message
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        use crate::message::{FanControlMessage, PowerControlMessage, ProfileMessage};
+        // Never publish readings taken before a user-initiated hardware change.
+        if matches!(
+            &message,
+            Message::ApplySettings
+                | Message::ResetSettings
+                | Message::FanControl(
+                    FanControlMessage::PolicyChanged(..)
+                        | FanControlMessage::SpeedChanged(..)
+                        | FanControlMessage::ApplyCurve
+                        | FanControlMessage::CurveControlToggled(_)
+                )
+                | Message::PowerControl(PowerControlMessage::ApplyLimit)
+                | Message::Profile(ProfileMessage::Selected(_) | ProfileMessage::Apply)
+        ) {
+            self.last_mutation = Some(std::time::Instant::now());
+        }
+
         match message {
             // Navigation
             Message::ViewChanged(view) => {
@@ -626,12 +666,7 @@ impl NvctlGui {
                     self.state.current_view = view;
                 } else {
                     match shortcut {
-                        KeyboardShortcut::Refresh => {
-                            self.state
-                                .replace_gpus_preserving_selection(self.monitor.detect_gpus());
-                            self.state
-                                .set_notification(Notification::success("GPU data refreshed"));
-                        }
+                        KeyboardShortcut::Refresh => return self.update(Message::RefreshGpus),
                         KeyboardShortcut::ToggleSidebar => {
                             self.toggle_sidebar();
                         }
@@ -661,8 +696,39 @@ impl NvctlGui {
             }
 
             Message::RefreshGpus => {
-                self.state
-                    .replace_gpus_preserving_selection(self.monitor.detect_gpus());
+                if self.refresh_started.is_some() {
+                    return Task::none();
+                }
+                self.refresh_started = Some(std::time::Instant::now());
+                let monitor = Arc::clone(&self.monitor);
+                Task::perform(
+                    read_in_background(move || monitor.detect_gpus()),
+                    Message::DiscoveryFinished,
+                )
+            }
+            Message::DiscoveryFinished(result) => {
+                let Some(started) = self.refresh_started.take() else {
+                    return Task::none();
+                };
+                match result {
+                    Ok(inventory) if !inventory.errors.is_empty() => {
+                        self.state.set_notification(Notification::warning(format!(
+                            "GPU refresh incomplete: {}",
+                            inventory.errors.join("; ")
+                        )))
+                    }
+                    Ok(_) if self.last_mutation.is_some_and(|time| time >= started) => {
+                        return self.update(Message::RefreshGpus)
+                    }
+                    Ok(inventory) => {
+                        self.state.replace_gpus_preserving_selection(inventory.gpus);
+                        self.state
+                            .set_notification(Notification::success("GPU data refreshed"));
+                    }
+                    Err(error) => self.state.set_notification(Notification::error(format!(
+                        "GPU refresh failed: {error}"
+                    ))),
+                }
                 Task::none()
             }
 
@@ -677,30 +743,11 @@ impl NvctlGui {
                 Task::none()
             }
 
-            Message::Tick(_now) => {
-                // Poll by UUID so an NVML re-enumeration cannot attach one
-                // physical GPU's telemetry to another GPU's state.
-                let gpu_uuids: Vec<String> = self
-                    .state
-                    .gpus
-                    .iter()
-                    .map(|gpu| gpu.info.uuid.clone())
-                    .collect();
-
-                // Poll all GPUs
-                for gpu_uuid in gpu_uuids {
-                    match self.monitor.poll_gpu_by_uuid(&gpu_uuid) {
-                        Ok(snapshot) => self.state.update_gpu_by_uuid(&gpu_uuid, snapshot),
-                        Err(error) => {
-                            // Preserve the previous valid snapshot; never replace it with zeroes.
-                            log::warn!("{}", error);
-                        }
-                    }
-                }
-
+            Message::Tick(now) => {
                 // A panic in the background curve worker must not silently
                 // leave fans fixed at their last manual speed.
                 let curve_restarted = match self.curve_daemon.write() {
+                    Ok(daemon) if daemon.is_running() => false,
                     Ok(mut daemon) => {
                         let daemon_state = daemon.state();
                         let has_enabled_curves = match daemon_state.read() {
@@ -781,6 +828,47 @@ impl NvctlGui {
                     }
                 }
 
+                let mut tasks = Vec::new();
+                for gpu in &mut self.state.gpus {
+                    let overdue = Duration::from_millis(self.config.preferences.poll_interval_ms)
+                        .saturating_mul(3);
+                    if now.saturating_duration_since(gpu.last_update) >= overdue {
+                        gpu.poll_failed = true;
+                    }
+                    let uuid = &gpu.info.uuid;
+                    if self.pending_polls.contains_key(uuid) {
+                        continue;
+                    }
+                    self.pending_polls
+                        .insert(uuid.clone(), std::time::Instant::now());
+                    let monitor = Arc::clone(&self.monitor);
+                    let target = uuid.clone();
+                    let uuid = uuid.clone();
+                    tasks.push(Task::perform(
+                        read_in_background(move || monitor.poll_gpu_by_uuid(&target).map(Box::new)),
+                        move |result| Message::PollFinished(uuid.clone(), result),
+                    ));
+                }
+                Task::batch(tasks)
+            }
+            Message::PollFinished(uuid, result) => {
+                let Some(started) = self.pending_polls.remove(&uuid) else {
+                    return Task::none();
+                };
+                if self.last_mutation.is_some_and(|time| time >= started) {
+                    return Task::none();
+                }
+                if let Some(gpu) = self.state.gpus.iter_mut().find(|gpu| gpu.info.uuid == uuid) {
+                    if gpu.last_update <= started {
+                        match result {
+                            Ok(snapshot) => self.state.update_gpu_by_uuid(&uuid, *snapshot),
+                            Err(error) => {
+                                log::warn!("{error}");
+                                gpu.poll_failed = true;
+                            }
+                        }
+                    }
+                }
                 Task::none()
             }
 
@@ -795,13 +883,13 @@ impl NvctlGui {
 
                 match msg {
                     FanControlMessage::PolicyChanged(fan_idx, policy) => {
-                        let gpu_indices = self.state.target_gpu_indices();
+                        let gpu_uuids = self.state.target_gpu_uuids();
                         let mut targets = Vec::new();
                         for gpu in self
                             .state
                             .gpus
                             .iter()
-                            .filter(|gpu| gpu_indices.contains(&gpu.index))
+                            .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                         {
                             if fan_idx as usize >= gpu.fan_speeds.len() {
                                 self.state.set_notification(Notification::error(format!(
@@ -897,13 +985,13 @@ impl NvctlGui {
                         )));
                     }
                     FanControlMessage::SpeedChanged(fan_idx, speed) => {
-                        let gpu_indices = self.state.target_gpu_indices();
+                        let gpu_uuids = self.state.target_gpu_uuids();
                         let mut targets = Vec::new();
                         for gpu in self
                             .state
                             .gpus
                             .iter()
-                            .filter(|gpu| gpu_indices.contains(&gpu.index))
+                            .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                         {
                             let Some(old_speed) = gpu.fan_speeds.get(fan_idx as usize) else {
                                 self.state.set_notification(Notification::error(format!(
@@ -1054,6 +1142,20 @@ impl NvctlGui {
                             }
                         }
                     }
+                    FanControlMessage::HysteresisChanged(margin) => {
+                        let curve = self
+                            .state
+                            .get_selected_curve()
+                            .unwrap_or_default()
+                            .with_hysteresis(margin);
+                        if let Some(edit) = self
+                            .state
+                            .editing_curves
+                            .get_mut(self.state.selected_curve_fan)
+                        {
+                            *edit = Some(curve);
+                        }
+                    }
                     FanControlMessage::CurvePointAdded(temp, speed) => {
                         let fan_idx = self.state.selected_curve_fan;
                         let current_curve = self
@@ -1126,7 +1228,7 @@ impl NvctlGui {
                         } else {
                             points.remove(index);
 
-                            match FanCurve::new(points, current_curve.default_speed()) {
+                            match current_curve.with_points(points) {
                                 Ok(new_curve) => {
                                     self.state.editing_curves[fan_idx] = Some(new_curve);
                                     self.state
@@ -1213,12 +1315,12 @@ impl NvctlGui {
                             .unwrap_or_default();
 
                         // Get GPU indices to apply to
-                        let gpu_indices = self.state.target_gpu_indices();
+                        let gpu_uuids = self.state.target_gpu_uuids();
                         let target_gpus: Vec<_> = self
                             .state
                             .gpus
                             .iter()
-                            .filter(|gpu| gpu_indices.contains(&gpu.index))
+                            .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                             .map(|gpu| (gpu.index, gpu.info.uuid.clone(), gpu.fan_speeds.len()))
                             .collect();
                         if target_gpus.is_empty() {
@@ -1316,13 +1418,13 @@ impl NvctlGui {
                         };
 
                         // Get GPU indices to apply to
-                        let gpu_indices = self.state.target_gpu_indices();
+                        let gpu_uuids = self.state.target_gpu_uuids();
                         let mut old_limits = Vec::new();
                         for gpu in self
                             .state
                             .gpus
                             .iter()
-                            .filter(|gpu| gpu_indices.contains(&gpu.index))
+                            .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                         {
                             let Some(constraints) = gpu.power_constraints else {
                                 self.state.set_notification(Notification::error(format!(
@@ -1378,12 +1480,12 @@ impl NvctlGui {
                         }
 
                         for gpu in &mut self.state.gpus {
-                            if gpu_indices.contains(&gpu.index) {
+                            if gpu_uuids.contains(&gpu.info.uuid) {
                                 gpu.power_limit = limit;
                             }
                         }
-                        for gpu_index in gpu_indices {
-                            self.state.set_gpu_pending_power(gpu_index, None);
+                        for gpu_uuid in gpu_uuids {
+                            self.state.set_gpu_pending_power(&gpu_uuid, None);
                         }
 
                         self.state.set_notification(Notification::success(format!(
@@ -1686,7 +1788,7 @@ impl NvctlGui {
 
             // Actions
             Message::ApplySettings => {
-                let gpu_indices = self.state.target_gpu_indices();
+                let gpu_uuids = self.state.target_gpu_uuids();
                 let Some(_) = self.state.current_gpu() else {
                     self.state
                         .set_notification(Notification::error("No GPU selected"));
@@ -1716,7 +1818,7 @@ impl NvctlGui {
                     .state
                     .gpus
                     .iter()
-                    .filter(|gpu| gpu_indices.contains(&gpu.index))
+                    .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                     .map(|gpu| (gpu.index, gpu.info.uuid.clone(), gpu.fan_speeds.len()))
                     .collect();
                 if target_gpus.is_empty() {
@@ -1731,7 +1833,7 @@ impl NvctlGui {
                         .state
                         .gpus
                         .iter()
-                        .filter(|gpu| gpu_indices.contains(&gpu.index))
+                        .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                     {
                         let Some(constraints) = gpu.power_constraints else {
                             self.state.set_notification(Notification::error(format!(
@@ -1823,12 +1925,12 @@ impl NvctlGui {
 
                 if let Some(limit) = pending_limit {
                     for gpu in &mut self.state.gpus {
-                        if gpu_indices.contains(&gpu.index) {
+                        if gpu_uuids.contains(&gpu.info.uuid) {
                             gpu.power_limit = limit;
                         }
                     }
-                    for &gpu_index in &gpu_indices {
-                        self.state.set_gpu_pending_power(gpu_index, None);
+                    for gpu_uuid in gpu_uuids {
+                        self.state.set_gpu_pending_power(&gpu_uuid, None);
                     }
                 }
                 self.state
@@ -1837,12 +1939,12 @@ impl NvctlGui {
             }
 
             Message::ResetSettings => {
-                let gpu_indices = self.state.target_gpu_indices();
+                let gpu_uuids = self.state.target_gpu_uuids();
                 let targets: Vec<_> = self
                     .state
                     .gpus
                     .iter()
-                    .filter(|gpu| gpu_indices.contains(&gpu.index))
+                    .filter(|gpu| gpu_uuids.contains(&gpu.info.uuid))
                     .map(|gpu| {
                         (
                             gpu.index,
@@ -1937,18 +2039,18 @@ impl NvctlGui {
                 }
 
                 if power_reset {
-                    for (gpu_index, _, _, _, default_limit) in &targets {
+                    for (_, gpu_uuid, _, _, default_limit) in &targets {
                         if let Some(gpu) = self
                             .state
                             .gpus
                             .iter_mut()
-                            .find(|gpu| gpu.index == *gpu_index)
+                            .find(|gpu| gpu.info.uuid == *gpu_uuid)
                         {
                             if let Some(default_limit) = default_limit {
                                 gpu.power_limit = *default_limit;
                             }
                         }
-                        self.state.set_gpu_pending_power(*gpu_index, None);
+                        self.state.set_gpu_pending_power(gpu_uuid, None);
                     }
                 }
 
@@ -2400,7 +2502,10 @@ impl Default for NvctlGui {
     fn default() -> Self {
         Self {
             state: AppState::default(),
-            monitor: GpuMonitor::new(),
+            monitor: Arc::new(GpuMonitor::new()),
+            pending_polls: Default::default(),
+            refresh_started: None,
+            last_mutation: None,
             profile_service: ProfileService::new(),
             config: GuiConfig::default(),
             config_writable: true,
@@ -2415,6 +2520,186 @@ impl Default for NvctlGui {
 mod tests {
     use super::*;
     use crate::message::{CurvePreset, FanControlMessage, PowerControlMessage};
+
+    #[test]
+    fn blocked_sensor_does_not_block_input_and_ticks_coalesce_until_completion() {
+        use crate::state::GpuState;
+        use nvctl::domain::GpuInfo;
+        use std::time::Instant;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut app = NvctlGui::default();
+            app.state
+                .gpus
+                .push(GpuState::new(GpuInfo::new(0, "GPU".into(), "id".into())));
+            let now = Instant::now();
+            let _task = app.update(Message::Tick(now));
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let ready = std::sync::Mutex::new(Some(ready_tx));
+            let worker = tokio::spawn(read_in_background(move || {
+                ready.lock().unwrap().take().unwrap().send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err("sensor read failed".into())
+            }));
+            ready_rx.await.unwrap();
+            let _ = app.update(Message::ViewChanged(View::Settings));
+            let _ = app.update(Message::Tick(now + Duration::from_millis(1)));
+            assert_eq!(app.state.current_view, View::Settings);
+            assert_eq!(app.pending_polls.len(), 1);
+            release_tx.send(()).unwrap();
+            let _ = app.update(Message::PollFinished("id".into(), worker.await.unwrap()));
+            assert!(app.pending_polls.is_empty());
+            assert!(app.state.gpus[0].poll_failed);
+            let _ = app.update(Message::Tick(Instant::now()));
+            assert!(app.pending_polls.contains_key("id"));
+            // A refresh completed while this poll was in flight.
+            app.state.gpus[0].last_update = Instant::now() + Duration::from_secs(1);
+            app.state.gpus[0].poll_failed = false;
+            let _ = app.update(Message::PollFinished(
+                "id".into(),
+                Err("worker stopped".into()),
+            ));
+            assert!(!app.state.gpus[0].poll_failed);
+            assert!(app.pending_polls.is_empty());
+        });
+    }
+
+    #[test]
+    fn delivered_batch_updates_by_uuid_and_skips_snapshots_superseded_by_refresh() {
+        use crate::state::GpuState;
+        use nvctl::mock::MockDevice;
+        use nvctl::nvml::GpuDevice;
+        let mut app = NvctlGui::default();
+        let a = MockDevice::new(2);
+        let b = MockDevice::new(1);
+        for device in [&a, &b] {
+            app.state.gpus.push(GpuState::new(device.info().unwrap()));
+        }
+        app.state.gpus[0].index = 0;
+        app.state.gpus[0].poll_failed = true;
+        let started = std::time::Instant::now();
+        for device in [&a, &b] {
+            app.pending_polls.insert(device.uuid().unwrap(), started);
+        }
+        app.state.gpus[1].last_update = started + Duration::from_secs(1);
+        for device in [&b, &a] {
+            let _ = app.update(Message::PollFinished(
+                device.uuid().unwrap(),
+                GpuMonitor::poll_device(device).map(Box::new),
+            ));
+        }
+        assert_eq!(app.state.gpus[0].index, 2);
+        assert_eq!(app.state.gpus[0].temperature, a.temperature().unwrap());
+        assert_eq!(app.state.gpus[0].fan_speeds.len(), 2);
+        assert_eq!(app.state.gpus[0].sample_times.len(), 1);
+        assert!(!app.state.gpus[0].poll_failed);
+        assert!(app.state.gpus[1].sample_times.is_empty());
+    }
+
+    #[test]
+    fn a_slow_gpu_becomes_stale_while_other_devices_continue_polling() {
+        use nvctl::mock::MockDevice;
+        use nvctl::nvml::GpuDevice;
+        let mut app = NvctlGui::default();
+        let a = MockDevice::new(0);
+        let b = MockDevice::new(1);
+        for device in [&a, &b] {
+            app.state
+                .gpus
+                .push(crate::state::GpuState::new(device.info().unwrap()));
+        }
+        let _ = app.update(Message::Tick(std::time::Instant::now()));
+        let pending_a = app.pending_polls[&a.uuid().unwrap()];
+        let later = std::time::Instant::now() + Duration::from_secs(16);
+        let _ = app.update(Message::Tick(later));
+        assert!(app.state.gpus[0].stale_age_seconds(later).is_some());
+        let _ = app.update(Message::PollFinished(
+            b.uuid().unwrap(),
+            GpuMonitor::poll_device(&b).map(Box::new),
+        ));
+        assert!(!app.state.gpus[1].poll_failed);
+        assert_eq!(app.pending_polls.len(), 1);
+        let _ = app.update(Message::Tick(std::time::Instant::now()));
+        assert_eq!(app.pending_polls.len(), 2);
+        assert_eq!(app.pending_polls[&a.uuid().unwrap()], pending_a);
+    }
+
+    #[test]
+    fn failed_or_partial_manual_refresh_preserves_inventory_until_a_complete_refresh() {
+        use crate::services::Discovery;
+        let mut app = NvctlGui::default();
+        app.state
+            .gpus
+            .push(crate::state::GpuState::new(nvctl::domain::GpuInfo::new(
+                0,
+                "mock".into(),
+                "id".into(),
+            )));
+        for result in [
+            Err("read error".into()),
+            Ok(Discovery {
+                errors: vec!["sensor error".into()],
+                ..Discovery::default()
+            }),
+        ] {
+            let _ = app.update(Message::KeyPressed(KeyboardShortcut::Refresh));
+            let started = app.refresh_started;
+            let _ = app.update(Message::RefreshGpus);
+            assert_eq!(app.refresh_started, started);
+            let _ = app.update(Message::DiscoveryFinished(result));
+            assert!(app.refresh_started.is_none());
+            assert_eq!(app.state.gpus.len(), 1);
+            assert!(app
+                .state
+                .notification
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("error"));
+        }
+        let _ = app.update(Message::RefreshGpus);
+        let _ = app.update(Message::DiscoveryFinished(Ok(Discovery::default())));
+        assert!(app.state.gpus.is_empty());
+    }
+
+    #[test]
+    fn hardware_change_invalidates_the_inflight_batch() {
+        let mut app = NvctlGui::default();
+        app.state
+            .gpus
+            .push(crate::state::GpuState::new(nvctl::domain::GpuInfo::new(
+                0,
+                "mock".into(),
+                "id".into(),
+            )));
+        app.pending_polls
+            .insert("id".into(), std::time::Instant::now());
+        let _ = app.update(Message::FanControl(FanControlMessage::SpeedChanged(
+            99,
+            FanSpeed::from_percentage_clamped(30),
+        )));
+        assert!(app.last_mutation.is_some());
+        let _ = app.update(Message::PollFinished("id".into(), Err("old read".into())));
+        assert!(!app.state.gpus[0].poll_failed);
+        assert!(app.pending_polls.is_empty());
+    }
+
+    #[test]
+    fn hysteresis_edits_apply_to_selected_curve_only() {
+        let mut app = NvctlGui::default();
+        app.state.init_curves_for_gpu(2);
+        app.state.selected_curve_fan = 1;
+        let _ = app.update(Message::FanControl(FanControlMessage::HysteresisChanged(4)));
+        assert!(app.state.editing_curves[0].is_none());
+        assert_eq!(
+            app.state.get_selected_curve().unwrap().hysteresis_celsius(),
+            4
+        );
+    }
 
     #[test]
     fn moving_curve_point_cannot_cross_neighbours_or_decrease_speed() {

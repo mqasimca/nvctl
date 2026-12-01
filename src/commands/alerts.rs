@@ -8,6 +8,7 @@ use crate::alerts::{
 };
 use crate::cli::args::{AlertCommands, OutputFormat};
 use crate::cli::output::{print_output, Message};
+use crate::commands::runtime::wait_while_running;
 use crate::error::{ConfigError, DomainError, Result};
 use crate::nvml::{GpuManager, NvmlManager};
 use serde::{Deserialize, Serialize};
@@ -265,22 +266,6 @@ fn run_alert_monitor(alert_config: AlertConfig, interval_secs: u64) -> Result<()
     process_runtime_commands(&mut manager)?;
     persist_snapshot(0, &manager)?;
     Ok(())
-}
-
-fn wait_while_running(running: &AtomicBool, duration: Duration) {
-    let Some(deadline) = std::time::Instant::now().checked_add(duration) else {
-        while running.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        return;
-    };
-    while running.load(Ordering::SeqCst) {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
-    }
 }
 
 fn run_alert_stop(format: OutputFormat) -> Result<()> {

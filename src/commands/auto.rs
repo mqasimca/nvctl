@@ -5,9 +5,9 @@ use crate::automation::{
 };
 use crate::cli::args::{AutoArgs, AutoCommands, OutputFormat};
 use crate::cli::output::{print_output, TableDisplay};
-use crate::commands::profile::{find_profile, load_catalog, wait_while_running};
-use crate::commands::runtime::install_shutdown_handler;
-use crate::commands::selection::{resolve_gpu_uuids, select_gpu_indices, GpuSelector};
+use crate::commands::profile::{find_profile, load_catalog};
+use crate::commands::runtime::{install_shutdown_handler, wait_while_running};
+use crate::commands::selection::{select_gpu_uuids, GpuSelector};
 use crate::config::{AutomationConfig, Config};
 use crate::error::{ConfigError, DomainError, Result};
 use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
@@ -73,8 +73,7 @@ fn run_automation(
     validate_profile_references(&config.automation, &catalog)?;
     let engine = AutomationEngine::new(&config.automation)?;
     let manager = NvmlManager::new()?;
-    let indices = select_gpu_indices(&manager, selector)?;
-    let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+    let target_uuids = select_gpu_uuids(&manager, selector)?;
     let _mutation_guard = if config.general.dry_run {
         None
     } else {
@@ -252,8 +251,7 @@ fn explain_automation(format: OutputFormat, selector: &GpuSelector, config: &Con
     validate_profile_references(&config.automation, &catalog)?;
     let engine = AutomationEngine::new(&config.automation)?;
     let manager = NvmlManager::new()?;
-    let indices = select_gpu_indices(&manager, selector)?;
-    let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+    let target_uuids = select_gpu_uuids(&manager, selector)?;
     let observations = collect_observations(&manager, &target_uuids)?;
     let matched = engine.evaluate(&observations);
     let desired = desired_profile(&matched, &config.automation);

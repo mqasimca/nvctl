@@ -3,7 +3,7 @@
 //! Provides the main interface for NVML initialization and device discovery.
 
 use crate::error::NvmlError;
-use crate::nvml::device::NvmlDevice;
+use crate::nvml::device::{NvmlDevice, RawLibrary};
 use crate::nvml::traits::{GpuDevice, GpuManager};
 
 use nvml_wrapper::Nvml;
@@ -11,6 +11,7 @@ use nvml_wrapper::Nvml;
 /// NVML manager for GPU discovery and management
 pub struct NvmlManager {
     nvml: Nvml,
+    raw: RawLibrary,
 }
 
 impl NvmlManager {
@@ -24,7 +25,10 @@ impl NvmlManager {
             other => NvmlError::InitializationFailed(other.to_string()),
         })?;
 
-        Ok(Self { nvml })
+        Ok(Self {
+            nvml,
+            raw: RawLibrary::default(),
+        })
     }
 
     /// Get a reference to the underlying NVML instance
@@ -46,7 +50,11 @@ impl GpuManager for NvmlManager {
             other => NvmlDevice::convert_error(other),
         })?;
 
-        Ok(NvmlDevice::new(device, index))
+        Ok(NvmlDevice::with_raw_library(
+            device,
+            index,
+            self.raw.clone(),
+        ))
     }
 
     fn device_by_uuid(&self, uuid: &str) -> Result<Self::Device<'_>, NvmlError> {
@@ -58,7 +66,11 @@ impl GpuManager for NvmlManager {
         })?;
         let index = device.index().map_err(NvmlDevice::convert_error)?;
 
-        Ok(NvmlDevice::new(device, index))
+        Ok(NvmlDevice::with_raw_library(
+            device,
+            index,
+            self.raw.clone(),
+        ))
     }
 
     fn device_by_name(&self, name: &str) -> Result<Self::Device<'_>, NvmlError> {
@@ -98,6 +110,21 @@ mod tests {
 
     // Note: These tests require actual NVIDIA hardware and drivers
     // They will be skipped if NVML is not available
+
+    #[test]
+    #[ignore = "Requires NVIDIA GPU"]
+    fn raw_symbols_are_initialized_once_across_device_handles() {
+        let manager = NvmlManager::new().unwrap();
+        let device = manager.device_by_index(0).unwrap();
+        assert!(manager.raw.get().is_none());
+        let first = device.raw().unwrap();
+        let reopened = manager.device_by_uuid(&device.uuid().unwrap()).unwrap();
+        assert!(std::ptr::eq(first, reopened.raw().unwrap()));
+        assert!(std::ptr::eq(
+            first,
+            manager.raw.get().unwrap().as_ref().unwrap()
+        ));
+    }
 
     #[test]
     #[ignore = "Requires NVIDIA GPU"]

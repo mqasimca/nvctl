@@ -3,7 +3,7 @@
 //! Manages alert rules, evaluates conditions, and triggers notifications.
 
 use super::types::{Alert, AlertRule, AlertState, MetricType};
-use crate::error::{AppError, DomainError, NvmlError, Result};
+use crate::error::{DomainError, NvmlError, Result};
 use crate::nvml::GpuDevice;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -27,6 +27,15 @@ impl Default for AlertManagerConfig {
             max_history: 1000,
         }
     }
+}
+
+/// Outcome of evaluating one GPU. A failed metric leaves its rules untouched.
+#[derive(Debug, Default)]
+pub struct AlertEvaluation {
+    /// Newly fired alerts in rule order.
+    pub fired: Vec<Alert>,
+    /// Operational read errors, reported once per metric. Unsupported metrics are skipped.
+    pub metric_errors: Vec<(MetricType, NvmlError)>,
 }
 
 /// Alert manager
@@ -135,39 +144,64 @@ impl AlertManager {
         self.history.clear();
     }
 
-    /// Evaluate all rules for a GPU
+    /// Evaluate rules and log individual sensor failures. Device identification errors
+    /// abort the evaluation. Use [`Self::evaluate_detailed`] to handle sensor errors directly.
     pub fn evaluate<D: GpuDevice>(&mut self, device: &D, gpu_index: u32) -> Result<Vec<Alert>> {
-        if !self.config.enabled {
-            return Ok(Vec::new());
+        let evaluation = self.evaluate_detailed(device, gpu_index)?;
+        for (metric, error) in evaluation.metric_errors {
+            log::warn!("Failed to read {metric} for GPU {gpu_index}: {error}");
         }
+        Ok(evaluation.fired)
+    }
 
-        let mut new_alerts = Vec::new();
+    /// Evaluate available metrics and return both notifications and sensor failures.
+    pub fn evaluate_detailed<D: GpuDevice>(
+        &mut self,
+        device: &D,
+        gpu_index: u32,
+    ) -> Result<AlertEvaluation> {
+        if !self.config.enabled {
+            return Ok(AlertEvaluation::default());
+        }
+        let gpu_uuid = device.uuid()?;
+        Ok(self.evaluate_rules(gpu_index, &gpu_uuid, |metric| {
+            Self::extract_metric_value(device, metric)
+        }))
+    }
+
+    fn evaluate_rules(
+        &mut self,
+        gpu_index: u32,
+        gpu_uuid: &str,
+        mut sample: impl FnMut(MetricType) -> std::result::Result<Option<f64>, NvmlError>,
+    ) -> AlertEvaluation {
+        let mut evaluation = AlertEvaluation::default();
+        let mut samples = HashMap::new();
         let mut resolved_alerts = Vec::new();
 
-        // Clone rules to avoid borrow issues
-        let rules = self.rules.clone();
-        // GPU indices can change after resets and hot-plug events. UUIDs keep
-        // active alerts attached to the same physical GPU.
-        let gpu_uuid = device.uuid()?;
-
-        for rule in &rules {
-            let alert_key = Alert::stable_id(&rule.id, gpu_index, Some(&gpu_uuid));
-            if !rule.enabled || !rule.gpu_filter.matches(gpu_index, Some(&gpu_uuid)) {
-                if let Some(alert) = self.take_resolved_alert(&alert_key) {
+        for rule in &self.rules {
+            let alert_key = Alert::stable_id(&rule.id, gpu_index, Some(gpu_uuid));
+            if !rule.enabled || !rule.gpu_filter.matches(gpu_index, Some(gpu_uuid)) {
+                if let Some(alert) = Self::take_resolved_alert(&mut self.active_alerts, &alert_key)
+                {
                     resolved_alerts.push(alert);
                 }
                 continue;
             }
 
-            // Extract metric value from device
-            let value = match self.extract_metric_value(device, rule.metric) {
-                Ok(Some(v)) => v,
-                Ok(None) => continue, // Metric not available
-                Err(AppError::Nvml(NvmlError::NotSupported(_))) => continue,
-                Err(error) => return Err(error),
-            };
+            let value = samples
+                .entry(rule.metric)
+                .or_insert_with(|| match sample(rule.metric) {
+                    Ok(value) => value,
+                    Err(NvmlError::NotSupported(_)) => None,
+                    Err(error) => {
+                        evaluation.metric_errors.push((rule.metric, error));
+                        None
+                    }
+                });
+            let Some(value) = *value else { continue };
 
-            let threshold_value = self.get_threshold_value(&rule.condition);
+            let threshold_value = Self::get_threshold_value(&rule.condition);
 
             // Check if condition is met
             if rule.evaluate(value) {
@@ -190,14 +224,14 @@ impl AlertManager {
                     // Check if alert should fire
                     if alert.should_fire(rule) && alert.state == AlertState::Pending {
                         alert.fire();
-                        new_alerts.push(alert.clone());
+                        evaluation.fired.push(alert.clone());
                     }
                 } else {
                     // Create new pending alert
                     let mut alert = Alert::new_pending_for_gpu(
                         rule,
                         gpu_index,
-                        Some(&gpu_uuid),
+                        Some(gpu_uuid),
                         value,
                         threshold_value,
                     );
@@ -205,14 +239,15 @@ impl AlertManager {
                     // Fire immediately if no duration requirement
                     if alert.should_fire(rule) {
                         alert.fire();
-                        new_alerts.push(alert.clone());
+                        evaluation.fired.push(alert.clone());
                     }
 
                     self.active_alerts.insert(alert.id.clone(), alert);
                 }
             } else {
                 // Condition no longer met, resolve alert if exists
-                if let Some(alert) = self.take_resolved_alert(&alert_key) {
+                if let Some(alert) = Self::take_resolved_alert(&mut self.active_alerts, &alert_key)
+                {
                     resolved_alerts.push(alert);
                 }
             }
@@ -223,7 +258,7 @@ impl AlertManager {
             self.add_to_history(alert);
         }
 
-        Ok(new_alerts)
+        evaluation
     }
 
     /// Resolve alerts belonging to GPUs that are no longer present.
@@ -245,7 +280,7 @@ impl AlertManager {
             .collect();
 
         for alert_id in missing_alert_ids {
-            if let Some(alert) = self.take_resolved_alert(&alert_id) {
+            if let Some(alert) = Self::take_resolved_alert(&mut self.active_alerts, &alert_id) {
                 self.add_to_history(alert);
             }
         }
@@ -253,10 +288,9 @@ impl AlertManager {
 
     /// Extract metric value from device
     fn extract_metric_value<D: GpuDevice>(
-        &self,
         device: &D,
         metric: MetricType,
-    ) -> Result<Option<f64>> {
+    ) -> std::result::Result<Option<f64>, NvmlError> {
         Ok(Some(match metric {
             MetricType::Temperature => device.temperature()?.as_celsius() as f64,
             MetricType::MemoryTemperature => {
@@ -266,7 +300,7 @@ impl AlertManager {
                     return Ok(None);
                 }
             }
-            MetricType::PowerUsage => device.power_usage()?.as_watts() as f64,
+            MetricType::PowerUsage => device.power_usage()?.as_watts_f64(),
             MetricType::PowerPercent => {
                 let usage = device.power_usage()?.as_milliwatts();
                 let limit = device.power_limit()?.as_milliwatts();
@@ -314,7 +348,7 @@ impl AlertManager {
     }
 
     /// Get threshold value from condition
-    fn get_threshold_value(&self, condition: &super::types::Condition) -> f64 {
+    fn get_threshold_value(condition: &super::types::Condition) -> f64 {
         use super::types::Condition;
         match condition {
             Condition::GreaterThan(v) | Condition::LessThan(v) | Condition::Equals(v) => *v,
@@ -337,8 +371,11 @@ impl AlertManager {
 
     /// Remove an active alert, preserving fired alerts as resolved history.
     /// Pending alerts were never delivered, so they are simply discarded.
-    fn take_resolved_alert(&mut self, alert_id: &str) -> Option<Alert> {
-        let mut alert = self.active_alerts.remove(alert_id)?;
+    fn take_resolved_alert(
+        active_alerts: &mut HashMap<String, Alert>,
+        alert_id: &str,
+    ) -> Option<Alert> {
+        let mut alert = active_alerts.remove(alert_id)?;
         if matches!(
             alert.state,
             AlertState::Firing | AlertState::Acknowledged | AlertState::Silenced
@@ -408,6 +445,138 @@ mod tests {
     use crate::alerts::{AlertRule, AlertSeverity, Condition, GpuFilter};
     use crate::domain::Temperature;
     use crate::mock::MockDevice;
+
+    fn immediate_rule(id: &str, metric: MetricType) -> AlertRule {
+        AlertRule::new(
+            id.to_owned(),
+            id.to_owned(),
+            metric,
+            Condition::GreaterThan(80.0),
+            AlertSeverity::Warning,
+        )
+    }
+
+    #[test]
+    fn a_failed_metric_preserves_its_alert_and_other_metrics_can_fire_or_resolve() {
+        use MetricType::{ClockSpeed, PowerUsage, Temperature};
+
+        let mut manager = AlertManager::default();
+        manager.add_rules(vec![
+            immediate_rule("hot", Temperature),
+            immediate_rule("power", PowerUsage),
+            immediate_rule("clock", ClockSpeed),
+            immediate_rule("power-again", PowerUsage),
+        ]);
+        let first = manager.evaluate_rules(0, "gpu", |metric| {
+            Ok(Some(if metric == Temperature { 20.0 } else { 90.0 }))
+        });
+        assert_eq!(first.fired.len(), 3);
+
+        let mut power_reads = 0;
+        let partial = manager.evaluate_rules(0, "gpu", |metric| match metric {
+            Temperature => Ok(Some(95.0)),
+            PowerUsage => {
+                power_reads += 1;
+                Err(NvmlError::Unknown("sensor unavailable".into()))
+            }
+            ClockSpeed => Ok(Some(20.0)),
+            _ => unreachable!(),
+        });
+        assert_eq!(power_reads, 1);
+        assert!(matches!(
+            partial.metric_errors.as_slice(),
+            [(PowerUsage, NvmlError::Unknown(_))]
+        ));
+        assert_eq!(partial.fired.len(), 1);
+        assert_eq!(partial.fired[0].rule_id, "hot");
+        assert_eq!(manager.history().len(), 1);
+        assert_eq!(manager.history()[0].rule_id, "clock");
+        assert_eq!(manager.active_alerts().len(), 3);
+
+        let recovered = manager.evaluate_rules(0, "gpu", |metric| {
+            Ok(Some(if metric == Temperature { 95.0 } else { 20.0 }))
+        });
+        assert!(recovered.fired.is_empty());
+        assert!(recovered.metric_errors.is_empty());
+        assert_eq!(manager.history().len(), 3);
+        assert_eq!(manager.active_alerts().len(), 1);
+    }
+
+    #[test]
+    fn matching_rules_share_each_sample_only_within_the_current_gpu_evaluation() {
+        use MetricType::{FanSpeed, MemoryTemperature, PowerUsage, Temperature};
+
+        let mut manager = AlertManager::default();
+        let mut disabled = immediate_rule("disabled", PowerUsage);
+        disabled.enabled = false;
+        manager.add_rule(disabled);
+        for metric in [Temperature, FanSpeed, MemoryTemperature] {
+            for suffix in ["first", "second"] {
+                manager.add_rule(immediate_rule(&format!("{metric}-{suffix}"), metric));
+            }
+        }
+
+        for (index, uuid, temp) in [(0, "first", 90.0), (1, "second", 92.0), (0, "first", 20.0)] {
+            let mut sampled = HashSet::new();
+            let result = manager.evaluate_rules(index, uuid, |metric| {
+                assert!(sampled.insert(metric), "duplicate read of {metric}");
+                match metric {
+                    Temperature => Ok(Some(temp)),
+                    FanSpeed => Err(NvmlError::NotSupported("fan".into())),
+                    MemoryTemperature => Ok(None),
+                    _ => panic!("unexpected read of {metric}"),
+                }
+            });
+            assert_eq!(sampled.len(), 3);
+            assert!(result.metric_errors.is_empty());
+            assert_eq!(result.fired.len(), if temp > 80.0 { 2 } else { 0 });
+            assert!(result.fired.iter().all(|alert| alert.current_value == temp));
+        }
+        assert_eq!(manager.history().len(), 2);
+    }
+
+    #[test]
+    fn public_evaluation_delivers_temperature_alert_when_a_later_fan_read_fails() {
+        let device = MockDevice::new(0);
+        device.set_temperature(Temperature::new(90));
+        device.remove_fan_reading(0);
+        let mut manager = AlertManager::default();
+        manager.add_rule(immediate_rule("hot", MetricType::Temperature));
+        manager.add_rule(immediate_rule("fan", MetricType::FanSpeed));
+
+        let alerts = manager.evaluate(&device, 0).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].rule_id, "hot");
+        let next = manager.evaluate_detailed(&device, 0).unwrap();
+        assert!(next.fired.is_empty());
+        assert!(matches!(
+            next.metric_errors.as_slice(),
+            [(MetricType::FanSpeed, NvmlError::InvalidArgument(_))]
+        ));
+    }
+
+    #[test]
+    fn identity_failure_precedes_rule_changes_and_disabled_evaluation_skips_identity() {
+        let device = MockDevice::new(0);
+        let mut manager = AlertManager::default();
+        manager.add_rule(immediate_rule("hot", MetricType::Temperature));
+        device.set_temperature(Temperature::new(90));
+        assert_eq!(manager.evaluate(&device, 0).unwrap().len(), 1);
+
+        device.fail_uuid_reads(true);
+        device.set_temperature(Temperature::new(20));
+        assert!(matches!(
+            manager.evaluate(&device, 0),
+            Err(crate::error::AppError::Nvml(NvmlError::GpuLost))
+        ));
+        assert!(manager.history().is_empty());
+        assert_eq!(manager.active_alerts().len(), 1);
+
+        manager.config.enabled = false;
+        let disabled = manager.evaluate_detailed(&device, 0).unwrap();
+        assert!(disabled.fired.is_empty());
+        assert!(disabled.metric_errors.is_empty());
+    }
 
     #[test]
     fn test_alert_manager_creation() {

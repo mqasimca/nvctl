@@ -14,6 +14,10 @@ use crate::nvml::traits::GpuDevice;
 
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
 use nvml_wrapper::Device;
+use nvml_wrapper_sys::bindings::NvmlLib;
+use std::sync::{Arc, OnceLock};
+
+pub(crate) type RawLibrary = Arc<OnceLock<Result<NvmlLib, String>>>;
 
 // Acoustic thresholds are not exposed by nvml-wrapper's high-level API.
 // Re-export the generated values instead of duplicating NVML enum ordinals.
@@ -58,19 +62,35 @@ fn raw_nvml_error(code: u32, operation: &str) -> NvmlError {
 /// NVML device wrapper implementing GpuDevice trait
 pub struct NvmlDevice<'a> {
     device: Device<'a>,
+    raw: RawLibrary,
     index: u32,
 }
 
 impl<'a> NvmlDevice<'a> {
     /// Create a new NVML device wrapper
     pub fn new(device: Device<'a>, index: u32) -> Self {
-        Self { device, index }
+        Self::with_raw_library(device, index, RawLibrary::default())
+    }
+
+    pub(crate) fn with_raw_library(device: Device<'a>, index: u32, raw: RawLibrary) -> Self {
+        Self { device, index, raw }
+    }
+
+    pub(super) fn raw(&self) -> Result<&NvmlLib, NvmlError> {
+        self.raw
+            .get_or_init(|| {
+                // SAFETY: use the NVIDIA driver library and its generated NVML signatures.
+                unsafe { NvmlLib::new("libnvidia-ml.so.1") }.map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| NvmlError::Unknown(format!("Failed to load NVML library: {error}")))
     }
 
     /// Convert NVML error to our error type
     pub(crate) fn convert_error(err: nvml_wrapper::error::NvmlError) -> NvmlError {
         use nvml_wrapper::error::NvmlError as NE;
         match err {
+            NE::FailedToLoadSymbol(symbol) => NvmlError::NotSupported(symbol),
             NE::NotSupported => {
                 NvmlError::NotSupported("Operation not supported by this GPU".to_string())
             }
@@ -148,18 +168,21 @@ impl GpuDevice for NvmlDevice<'_> {
         let handle = unsafe { self.device.handle() };
 
         let current = optional_metric(get_temperature_threshold_raw(
+            self.raw()?,
             handle,
             NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR,
         ))?
         .map(Temperature::new);
 
         let min = optional_metric(get_temperature_threshold_raw(
+            self.raw()?,
             handle,
             NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MIN,
         ))?
         .map(Temperature::new);
 
         let max = optional_metric(get_temperature_threshold_raw(
+            self.raw()?,
             handle,
             NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_MAX,
         ))?
@@ -171,6 +194,7 @@ impl GpuDevice for NvmlDevice<'_> {
     fn set_acoustic_limit(&mut self, temp: Temperature) -> Result<(), NvmlError> {
         let handle = unsafe { self.device.handle() };
         set_temperature_threshold_raw(
+            self.raw()?,
             handle,
             NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR,
             temp.as_celsius(),
@@ -178,11 +202,7 @@ impl GpuDevice for NvmlDevice<'_> {
     }
 
     fn fan_count(&self) -> Result<u32, NvmlError> {
-        match self.device.num_fans() {
-            Ok(count) => Ok(count),
-            Err(nvml_wrapper::error::NvmlError::NotSupported) => Ok(0),
-            Err(error) => Err(Self::convert_error(error)),
-        }
+        reported_fan_count(self.device.num_fans())
     }
 
     fn fan_speed(&self, fan_idx: u32) -> Result<FanSpeed, NvmlError> {
@@ -232,7 +252,7 @@ impl GpuDevice for NvmlDevice<'_> {
     fn cooler_target(&self, fan_idx: u32) -> Result<CoolerTarget, NvmlError> {
         // Use raw FFI to get cooler info
         let handle = unsafe { self.device.handle() };
-        get_cooler_target_raw(handle, fan_idx)
+        get_cooler_target_raw(self.raw()?, handle, fan_idx)
     }
 
     fn power_limit(&self) -> Result<PowerLimit, NvmlError> {
@@ -345,7 +365,7 @@ impl GpuDevice for NvmlDevice<'_> {
 
     fn memory_temperature(&self) -> Result<Option<Temperature>, NvmlError> {
         // SAFETY: handle() is safe to call within the lifetime of the Device
-        match get_memory_temperature_raw(unsafe { self.device.handle() }) {
+        match get_memory_temperature_raw(self.raw()?, unsafe { self.device.handle() }) {
             Ok(temp) => Ok(Some(Temperature::new(temp))),
             Err(NvmlError::NotSupported(_)) => Ok(None),
             Err(e) => Err(e),
@@ -353,27 +373,33 @@ impl GpuDevice for NvmlDevice<'_> {
     }
 
     fn encoder_utilization(&self) -> Result<Option<EncoderUtilization>, NvmlError> {
-        // SAFETY: handle() is safe to call within the lifetime of the Device
-        match get_encoder_utilization_raw(unsafe { self.device.handle() }) {
-            Ok((utilization, sampling_period)) => Ok(Some(EncoderUtilization::new(
-                utilization_percentage(utilization, "encoder utilization")?,
-                sampling_period,
-            ))),
-            Err(NvmlError::NotSupported(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        optional_metric(
+            self.device
+                .encoder_utilization()
+                .map_err(Self::convert_error),
+        )?
+        .map(|info| {
+            Ok(EncoderUtilization::new(
+                utilization_percentage(info.utilization, "encoder utilization")?,
+                info.sampling_period,
+            ))
+        })
+        .transpose()
     }
 
     fn decoder_utilization(&self) -> Result<Option<DecoderUtilization>, NvmlError> {
-        // SAFETY: handle() is safe to call within the lifetime of the Device
-        match get_decoder_utilization_raw(unsafe { self.device.handle() }) {
-            Ok((utilization, sampling_period)) => Ok(Some(DecoderUtilization::new(
-                utilization_percentage(utilization, "decoder utilization")?,
-                sampling_period,
-            ))),
-            Err(NvmlError::NotSupported(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        optional_metric(
+            self.device
+                .decoder_utilization()
+                .map_err(Self::convert_error),
+        )?
+        .map(|info| {
+            Ok(DecoderUtilization::new(
+                utilization_percentage(info.utilization, "decoder utilization")?,
+                info.sampling_period,
+            ))
+        })
+        .transpose()
     }
 
     fn ecc_mode(&self) -> Result<Option<EccMode>, NvmlError> {
@@ -444,14 +470,16 @@ impl GpuDevice for NvmlDevice<'_> {
                 .map_err(Self::convert_error)?,
         )?;
 
-        // Get current generation and width from raw NVML C API
-        // SAFETY: handle() is safe to call within the lifetime of the Device
-        let current_gen = pcie_generation(get_current_pcie_generation_raw(unsafe {
-            self.device.handle()
-        })?)?;
-        let current_width = pcie_width(get_current_pcie_link_width_raw(unsafe {
-            self.device.handle()
-        })?)?;
+        let current_gen = pcie_generation(
+            self.device
+                .current_pcie_link_gen()
+                .map_err(Self::convert_error)?,
+        )?;
+        let current_width = pcie_width(
+            self.device
+                .current_pcie_link_width()
+                .map_err(Self::convert_error)?,
+        )?;
 
         let link_status = PcieLinkStatus::new(current_gen, max_gen, current_width, max_width);
 
@@ -471,8 +499,11 @@ impl GpuDevice for NvmlDevice<'_> {
         let throughput = PcieThroughput::new(tx_bytes, rx_bytes);
 
         // Get PCIe replay counter
-        let replay_count = get_pcie_replay_counter_raw(unsafe { self.device.handle() })?;
-        let replay_counter = PcieReplayCounter::new(replay_count);
+        let replay_count = self
+            .device
+            .pcie_replay_counter()
+            .map_err(Self::convert_error)?;
+        let replay_counter = PcieReplayCounter::new(replay_count.into());
 
         Ok(PcieMetrics::new(link_status, throughput, replay_counter))
     }
@@ -551,6 +582,13 @@ impl GpuDevice for NvmlDevice<'_> {
     }
 }
 
+// Older NVML versions can omit the fan-count symbol entirely.
+fn reported_fan_count(
+    result: Result<u32, nvml_wrapper::error::NvmlError>,
+) -> Result<u32, NvmlError> {
+    optional_metric(result.map_err(NvmlDevice::convert_error)).map(Option::unwrap_or_default)
+}
+
 fn optional_metric<T>(result: Result<T, NvmlError>) -> Result<Option<T>, NvmlError> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -595,24 +633,17 @@ fn pcie_width(value: u32) -> Result<PcieLinkWidth, NvmlError> {
 ///
 /// This bypasses nvml-wrapper to access thresholds not exposed by the high-level API.
 fn get_temperature_threshold_raw(
+    lib: &NvmlLib,
     handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
     threshold_type: u32,
 ) -> Result<i32, NvmlError> {
-    use libloading::{Library, Symbol};
     use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
     use std::os::raw::c_uint;
 
-    type GetThresholdFn = unsafe extern "C" fn(
-        nvml_wrapper_sys::bindings::nvmlDevice_t,
-        c_uint,
-        *mut c_uint,
-    ) -> c_uint;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetThresholdFn> = unsafe { lib.get(b"nvmlDeviceGetTemperatureThreshold") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
+    let func = lib
+        .nvmlDeviceGetTemperatureThreshold
+        .as_ref()
+        .map_err(|error| NvmlError::NotSupported(error.to_string()))?;
 
     let mut temp: c_uint = 0;
     let result = unsafe { func(handle, threshold_type, &mut temp) };
@@ -632,22 +663,18 @@ fn get_temperature_threshold_raw(
 ///
 /// This bypasses nvml-wrapper to access thresholds not exposed by the high-level API.
 fn set_temperature_threshold_raw(
+    lib: &NvmlLib,
     handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
     threshold_type: u32,
     temp: i32,
 ) -> Result<(), NvmlError> {
-    use libloading::{Library, Symbol};
     use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
     use std::os::raw::c_int;
 
-    type SetThresholdFn =
-        unsafe extern "C" fn(nvml_wrapper_sys::bindings::nvmlDevice_t, u32, *mut c_int) -> u32;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<SetThresholdFn> = unsafe { lib.get(b"nvmlDeviceSetTemperatureThreshold") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
+    let func = lib
+        .nvmlDeviceSetTemperatureThreshold
+        .as_ref()
+        .map_err(|error| NvmlError::NotSupported(error.to_string()))?;
 
     let mut temp_val = temp as c_int;
     let result = unsafe { func(handle, threshold_type, &mut temp_val) };
@@ -666,26 +693,16 @@ fn set_temperature_threshold_raw(
 ///
 /// Returns what the cooler is designed to cool (GPU, Memory, Power Supply, etc.)
 fn get_cooler_target_raw(
+    lib: &NvmlLib,
     handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
     fan_idx: u32,
 ) -> Result<CoolerTarget, NvmlError> {
-    use libloading::{Library, Symbol};
-    use nvml_wrapper_sys::bindings::{
-        nvmlCoolerInfo_t, nvmlReturn_enum, nvmlReturn_enum_NVML_SUCCESS,
-    };
+    use nvml_wrapper_sys::bindings::{nvmlCoolerInfo_t, nvmlReturn_enum_NVML_SUCCESS};
 
-    type GetCoolerInfoFn = unsafe extern "C" fn(
-        nvml_wrapper_sys::bindings::nvmlDevice_t,
-        *mut nvmlCoolerInfo_t,
-    ) -> nvmlReturn_enum;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetCoolerInfoFn> =
-        unsafe { lib.get(b"nvmlDeviceGetCoolerInfo") }.map_err(|e| {
-            NvmlError::NotSupported(format!("nvmlDeviceGetCoolerInfo not available: {}", e))
-        })?;
+    let func = lib
+        .nvmlDeviceGetCoolerInfo
+        .as_ref()
+        .map_err(|error| NvmlError::NotSupported(error.to_string()))?;
 
     let mut cooler_info = nvmlCoolerInfo_t {
         version: nvml_struct_version::<nvmlCoolerInfo_t>(1),
@@ -705,26 +722,19 @@ fn get_cooler_target_raw(
 
 /// Get memory temperature using raw FFI
 fn get_memory_temperature_raw(
+    lib: &NvmlLib,
     handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
 ) -> Result<i32, NvmlError> {
-    use libloading::{Library, Symbol};
     use nvml_wrapper_sys::bindings::{
-        nvmlGpuThermalSettings_t, nvmlReturn_enum, nvmlReturn_enum_NVML_SUCCESS,
+        nvmlGpuThermalSettings_t, nvmlReturn_enum_NVML_SUCCESS,
         nvmlThermalTarget_t_NVML_THERMAL_TARGET_ALL,
         nvmlThermalTarget_t_NVML_THERMAL_TARGET_MEMORY,
     };
 
-    type GetThermalSettingsFn = unsafe extern "C" fn(
-        nvml_wrapper_sys::bindings::nvmlDevice_t,
-        u32,
-        *mut nvmlGpuThermalSettings_t,
-    ) -> nvmlReturn_enum;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetThermalSettingsFn> = unsafe { lib.get(b"nvmlDeviceGetThermalSettings") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
+    let func = lib
+        .nvmlDeviceGetThermalSettings
+        .as_ref()
+        .map_err(|error| NvmlError::NotSupported(error.to_string()))?;
 
     // NVML returns up to NVML_MAX_THERMAL_SENSORS_PER_GPU entries. Asking for
     // the ALL target lets us identify the entry whose target is memory.
@@ -753,153 +763,6 @@ fn get_memory_temperature_raw(
     }
 }
 
-/// Get encoder utilization using raw FFI
-///
-/// Returns (utilization_percent, sampling_period_us)
-fn get_encoder_utilization_raw(
-    handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
-) -> Result<(u32, u32), NvmlError> {
-    use libloading::{Library, Symbol};
-    use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
-    use std::os::raw::c_uint;
-
-    type GetEncoderUtilFn = unsafe extern "C" fn(
-        nvml_wrapper_sys::bindings::nvmlDevice_t,
-        *mut c_uint,
-        *mut c_uint,
-    ) -> c_uint;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetEncoderUtilFn> = unsafe { lib.get(b"nvmlDeviceGetEncoderUtilization") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
-
-    let mut utilization: c_uint = 0;
-    let mut sampling_period: c_uint = 0;
-    let result = unsafe { func(handle, &mut utilization, &mut sampling_period) };
-
-    if result == nvmlReturn_enum_NVML_SUCCESS {
-        Ok((utilization, sampling_period))
-    } else {
-        Err(raw_nvml_error(result, "reading encoder utilization"))
-    }
-}
-
-/// Get decoder utilization using raw FFI
-///
-/// Returns (utilization_percent, sampling_period_us)
-fn get_decoder_utilization_raw(
-    handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
-) -> Result<(u32, u32), NvmlError> {
-    use libloading::{Library, Symbol};
-    use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
-    use std::os::raw::c_uint;
-
-    type GetDecoderUtilFn = unsafe extern "C" fn(
-        nvml_wrapper_sys::bindings::nvmlDevice_t,
-        *mut c_uint,
-        *mut c_uint,
-    ) -> c_uint;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetDecoderUtilFn> = unsafe { lib.get(b"nvmlDeviceGetDecoderUtilization") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
-
-    let mut utilization: c_uint = 0;
-    let mut sampling_period: c_uint = 0;
-    let result = unsafe { func(handle, &mut utilization, &mut sampling_period) };
-
-    if result == nvmlReturn_enum_NVML_SUCCESS {
-        Ok((utilization, sampling_period))
-    } else {
-        Err(raw_nvml_error(result, "reading decoder utilization"))
-    }
-}
-
-/// Get current PCIe generation using raw FFI
-fn get_current_pcie_generation_raw(
-    handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
-) -> Result<u32, NvmlError> {
-    use libloading::{Library, Symbol};
-    use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
-    use std::os::raw::c_uint;
-
-    type GetPcieGenFn =
-        unsafe extern "C" fn(nvml_wrapper_sys::bindings::nvmlDevice_t, *mut c_uint) -> c_uint;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetPcieGenFn> = unsafe { lib.get(b"nvmlDeviceGetCurrPcieLinkGeneration") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
-
-    let mut generation: c_uint = 0;
-    let result = unsafe { func(handle, &mut generation) };
-
-    if result == nvmlReturn_enum_NVML_SUCCESS {
-        Ok(generation)
-    } else {
-        Err(raw_nvml_error(result, "reading current PCIe generation"))
-    }
-}
-
-/// Get current PCIe link width using raw FFI
-fn get_current_pcie_link_width_raw(
-    handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
-) -> Result<u32, NvmlError> {
-    use libloading::{Library, Symbol};
-    use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
-    use std::os::raw::c_uint;
-
-    type GetPcieLinkWidthFn =
-        unsafe extern "C" fn(nvml_wrapper_sys::bindings::nvmlDevice_t, *mut c_uint) -> c_uint;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetPcieLinkWidthFn> = unsafe { lib.get(b"nvmlDeviceGetCurrPcieLinkWidth") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
-
-    let mut width: c_uint = 0;
-    let result = unsafe { func(handle, &mut width) };
-
-    if result == nvmlReturn_enum_NVML_SUCCESS {
-        Ok(width)
-    } else {
-        Err(raw_nvml_error(result, "reading current PCIe link width"))
-    }
-}
-
-/// Get PCIe replay counter using raw FFI
-fn get_pcie_replay_counter_raw(
-    handle: nvml_wrapper_sys::bindings::nvmlDevice_t,
-) -> Result<u64, NvmlError> {
-    use libloading::{Library, Symbol};
-    use nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS;
-    use std::os::raw::c_uint;
-
-    type GetPcieReplayFn =
-        unsafe extern "C" fn(nvml_wrapper_sys::bindings::nvmlDevice_t, *mut c_uint) -> c_uint;
-
-    let lib = unsafe { Library::new("libnvidia-ml.so.1") }
-        .map_err(|e| NvmlError::Unknown(format!("Failed to load NVML library: {}", e)))?;
-
-    let func: Symbol<GetPcieReplayFn> = unsafe { lib.get(b"nvmlDeviceGetPcieReplayCounter") }
-        .map_err(|e| NvmlError::NotSupported(format!("Function not available: {}", e)))?;
-
-    let mut counter: c_uint = 0;
-    let result = unsafe { func(handle, &mut counter) };
-
-    if result == nvmlReturn_enum_NVML_SUCCESS {
-        Ok(counter as u64)
-    } else {
-        Err(raw_nvml_error(result, "reading the PCIe replay counter"))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -907,6 +770,31 @@ mod tests {
         nvmlCoolerInfo_t, nvmlReturn_enum_NVML_ERROR_INVALID_ARGUMENT,
         nvmlReturn_enum_NVML_ERROR_NOT_SUPPORTED, nvmlReturn_enum_NVML_ERROR_NO_PERMISSION,
     };
+
+    #[test]
+    fn fan_discovery_handles_missing_driver_support_and_propagates_device_loss() {
+        use nvml_wrapper::error::NvmlError as Driver;
+        assert_eq!(reported_fan_count(Ok(3)).unwrap(), 3);
+        for error in [
+            Driver::NotSupported,
+            Driver::FailedToLoadSymbol("nvmlDeviceGetNumFans".into()),
+        ] {
+            assert_eq!(reported_fan_count(Err(error)).unwrap(), 0);
+        }
+        assert!(matches!(
+            reported_fan_count(Err(Driver::GpuLost)),
+            Err(NvmlError::GpuLost)
+        ));
+    }
+
+    #[test]
+    fn missing_optional_driver_symbol_is_unsupported() {
+        use nvml_wrapper::error::NvmlError::FailedToLoadSymbol;
+        assert!(matches!(
+            NvmlDevice::convert_error(FailedToLoadSymbol("optional".into())),
+            NvmlError::NotSupported(_)
+        ));
+    }
 
     #[test]
     fn acoustic_threshold_constants_match_nvml() {

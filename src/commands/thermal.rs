@@ -4,7 +4,7 @@
 
 use crate::cli::args::{OutputFormat, ThermalArgs, ThermalCommands};
 use crate::cli::output::{AcousticStatus, Message, OutputWriter};
-use crate::commands::selection::{resolve_gpu_uuids, select_gpu_indices, GpuSelector};
+use crate::commands::selection::{select_devices, select_gpu_uuids, GpuSelector};
 use crate::domain::Temperature;
 use crate::error::{DomainError, NvmlError, Result};
 use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
@@ -22,8 +22,7 @@ pub fn run_thermal(
     match &args.command {
         ThermalCommands::Status => run_thermal_status(&manager, format, selector),
         ThermalCommands::Limit { celsius } => {
-            let indices = select_gpu_indices(&manager, selector)?;
-            let target_uuids = resolve_gpu_uuids(&manager, &indices)?;
+            let target_uuids = select_gpu_uuids(&manager, selector)?;
             let _mutation_guard = (!dry_run)
                 .then(|| GpuMutationGuard::acquire(&target_uuids, "thermal limit"))
                 .transpose()?;
@@ -37,11 +36,11 @@ fn run_thermal_status(
     format: OutputFormat,
     selector: &GpuSelector,
 ) -> Result<()> {
-    let indices = select_gpu_indices(manager, selector)?;
+    let devices = select_devices(manager, selector)?;
     let mut output = OutputWriter::new(format);
 
-    for idx in indices {
-        let device = manager.device_by_index(idx)?;
+    for device in devices {
+        let idx = device.index();
         let info = device.info()?;
 
         let current_temp = device.temperature()?.as_celsius();

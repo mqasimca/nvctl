@@ -19,12 +19,45 @@ pub enum MutationLockError {
 /// Holds exclusive advisory locks for a sorted set of stable GPU UUIDs.
 pub struct GpuMutationGuard {
     files: Vec<File>,
+    #[cfg(target_os = "linux")]
+    _global_claims: Vec<std::os::unix::net::UnixDatagram>,
 }
 
 impl GpuMutationGuard {
     /// Claim every selected GPU for the duration of a mutating command.
     pub fn acquire(gpu_uuids: &[String], owner: &str) -> Result<Self, MutationLockError> {
-        Self::acquire_in(&lock_directory(), gpu_uuids, owner)
+        Self::acquire_at(&lock_directory(), gpu_uuids, owner)
+    }
+
+    fn acquire_at(
+        directory: &Path,
+        gpu_uuids: &[String],
+        owner: &str,
+    ) -> Result<Self, MutationLockError> {
+        let guard = Self::acquire_in(directory, gpu_uuids, owner)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr, UnixDatagram};
+            // Abstract sockets are independent of the user's home and umask. The
+            // kernel releases the claim when the last owning descriptor closes.
+            let mut guard = guard;
+            for uuid in gpu_uuids.iter().collect::<std::collections::BTreeSet<_>>() {
+                let address = SocketAddr::from_abstract_name(format!("nvctl.gpu.{uuid}"))?;
+                match UnixDatagram::bind_addr(&address) {
+                    Ok(socket) => guard._global_claims.push(socket),
+                    Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                        return Err(MutationLockError::Busy {
+                            gpu_uuid: uuid.clone(),
+                        });
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(guard)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(guard)
     }
 
     fn acquire_in(
@@ -37,10 +70,15 @@ impl GpuMutationGuard {
         sorted_uuids.sort_unstable();
         sorted_uuids.dedup();
 
-        let mut files = Vec::with_capacity(sorted_uuids.len());
+        // Explicitly unlock on every exit, including partial acquisition.
+        let mut guard = Self {
+            files: Vec::with_capacity(sorted_uuids.len()),
+            #[cfg(target_os = "linux")]
+            _global_claims: Vec::new(),
+        };
         for gpu_uuid in sorted_uuids {
             let path = directory.join(lock_filename(&gpu_uuid));
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -54,14 +92,15 @@ impl GpuMutationGuard {
                 Err(error) => return Err(error.into()),
             }
 
+            guard.files.push(file);
+            let file = guard.files.last_mut().expect("just pushed the locked file");
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             writeln!(file, "pid={}", std::process::id())?;
             writeln!(file, "owner={owner}")?;
             file.sync_data()?;
-            files.push(file);
         }
-        Ok(Self { files })
+        Ok(guard)
     }
 }
 
@@ -95,6 +134,31 @@ fn lock_filename(gpu_uuid: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn different_data_directories_contend_for_the_same_gpu() {
+        const CHILD: &str = "NVCTL_TEST_CONTENDED_UUID";
+        if let Some(uuid) = std::env::var_os(CHILD) {
+            let uuid = uuid.into_string().unwrap();
+            assert!(matches!(
+                GpuMutationGuard::acquire(&[uuid], "child"),
+                Err(MutationLockError::Busy { .. })
+            ));
+            return;
+        }
+        let directory = tempdir().unwrap();
+        let uuid = format!("test-{}", std::process::id());
+        let held =
+            GpuMutationGuard::acquire_at(directory.path(), std::slice::from_ref(&uuid), "parent")
+                .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "services::mutation_lock::tests::different_data_directories_contend_for_the_same_gpu"])
+            .env(CHILD, &uuid).env("XDG_DATA_HOME", directory.path()).status().unwrap();
+        assert!(status.success());
+        drop(held);
+        GpuMutationGuard::acquire_at(directory.path(), &[uuid], "after release").unwrap();
+    }
 
     #[test]
     fn rejects_contention_and_releases_on_drop() {

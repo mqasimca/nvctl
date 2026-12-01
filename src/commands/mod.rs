@@ -5,10 +5,12 @@
 pub mod alerts;
 pub mod auto;
 pub mod control;
+pub mod events;
 pub mod fan;
 pub mod health;
 pub mod info;
 pub mod list;
+pub mod measure;
 pub mod power;
 pub mod processes;
 pub mod profile;
@@ -28,3 +30,5 @@ pub use processes::run_processes;
 pub use profile::run_profile;
 pub use selection::GpuSelector;
 pub use thermal::run_thermal;
+
+pub mod watch;

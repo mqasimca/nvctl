@@ -7,18 +7,18 @@ use crate::cli::output::{
     EccStatus, FanInfo, FanStatus, MemoryTempStatus, OutputWriter, PcieStatus, PowerStatus,
     ThermalStatus, VideoStatus,
 };
-use crate::commands::selection::{select_gpu_indices, GpuSelector};
+use crate::commands::selection::{select_devices, GpuSelector};
 use crate::domain::EccMode;
 use crate::error::{NvmlError, Result};
 use crate::health::system_uptime_seconds;
-use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
+use crate::nvml::{GpuDevice, NvmlManager};
 
 /// Execute the info command
 pub fn run_info(args: &InfoArgs, format: OutputFormat, selector: &GpuSelector) -> Result<()> {
     let manager = NvmlManager::new()?;
 
     // Determine which GPUs to show info for
-    let indices = select_gpu_indices(&manager, selector)?;
+    let devices = select_devices(&manager, selector)?;
 
     // Determine what info to show
     let show_all = args.all
@@ -38,8 +38,8 @@ pub fn run_info(args: &InfoArgs, format: OutputFormat, selector: &GpuSelector) -
     let show_video = show_all || args.video;
     let mut output = OutputWriter::new(format);
 
-    for idx in indices {
-        let device = manager.device_by_index(idx)?;
+    for device in devices {
+        let idx = device.index();
         let info = device.info()?;
 
         if show_fan {

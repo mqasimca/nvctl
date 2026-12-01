@@ -16,3 +16,4 @@ pub use monitor::Monitor;
 pub use mutation_lock::{GpuMutationGuard, MutationLockError};
 pub use power_service::PowerService;
 pub use profile_controller::{ProfileApplyError, ProfileApplyReport, ProfileController};
+pub mod telemetry;

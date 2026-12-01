@@ -185,6 +185,35 @@ nvctl --gpu 0 info --all      # Specific GPU
 nvctl --gpu-name "RTX 5080" info  # By name
 ```
 
+### Live telemetry
+
+`nvctl watch` streams temperature, power, GPU utilization, and per-fan speed. Select GPUs with the usual global flags. Each sampling round emits one record per selected UUID. Stop with Ctrl-C or use `--count` to capture a fixed number of rounds.
+
+```bash
+nvctl watch --gpu 0
+nvctl watch --interval 2 --count 30 --format json > telemetry.jsonl
+```
+
+JSON Lines records contain a UTC timestamp, GPU index and UUID, temperature in °C, power in watts, utilization in percent, and an array of fan speeds in percent. The dashboard samples the same measurements in the background. Its history uses elapsed time and survives device refreshes for GPUs with the same UUID.
+
+### Measure energy and throttling
+
+```bash
+nvctl measure --gpu 0 --duration 60
+nvctl measure --duration 60 --format json
+```
+
+Each selected GPU gets one result with elapsed seconds, whole-GPU watt-hours, average watts, and seconds spent under each clock limit. All workloads on the GPU contribute. Throttle reasons can overlap. An unsupported counter or a counter that decreased during the interval appears as `N/A` in text and `null` in JSON. If the whole-GPU energy counter resets, all counter differences for that GPU are unavailable. Ctrl-C finishes the interval early and prints the measurement.
+
+### Monitor GPU faults
+
+```bash
+nvctl events --gpu 0
+nvctl events --json > faults.jsonl
+```
+
+Each live Xid notification includes the UTC observation time, GPU UUID, and NVIDIA Xid code. Output stays quiet until an event arrives. Ctrl-C stops monitoring. GPUs without Xid support are reported on stderr and skipped. NVML can return the latest Xid code for multiple pending events.
+
 ### Fan Control
 
 ```bash
@@ -401,6 +430,8 @@ Options:
 - `--default-speed N` - Speed below first curve point (default: 30)
 - `--power-limit N` - Also enforce power limit in watts
 
+For quieter operation around a curve step, set `hysteresis_celsius` in `[fan]` or in an individual profile’s fan curve. The GUI exposes the same setting under **Fan Curves → Downward hysteresis**. With a 3°C margin and a 75°C step, the speed increases at 75°C and can decrease once the temperature falls below 72°C. The default margin is zero.
+
 With power limit:
 
 ```bash
@@ -442,6 +473,7 @@ index = 0
 
 [fan]
 default_speed = 30
+hysteresis_celsius = 0
 
 [[fan.curve]]
 temperature = 40

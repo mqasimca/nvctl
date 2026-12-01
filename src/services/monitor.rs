@@ -80,6 +80,18 @@ impl Monitor {
 
     /// Execute a single control tick on a device
     pub fn tick<D: GpuDevice>(&mut self, device: &mut D, gpu_index: u32) -> Result<(), AppError> {
+        self.tick_with_power_baseline(device, gpu_index).map(|_| ())
+    }
+
+    // Keep a rollback entry only after this GPU completed its tick.
+    fn tick_with_power_baseline<D: GpuDevice>(
+        &mut self,
+        device: &mut D,
+        gpu_index: u32,
+    ) -> Result<Option<PowerLimit>, AppError> {
+        if self.config.dry_run {
+            return self.apply_settings(device, gpu_index).map(|()| None);
+        }
         let original_fans: Vec<_> = (0..device.fan_count()?)
             .map(|fan_index| {
                 Ok((
@@ -89,22 +101,14 @@ impl Monitor {
                 ))
             })
             .collect::<Result<Vec<_>, crate::error::NvmlError>>()?;
-        let original_power_limit =
-            if self.config.dry_run || self.power_service.target_limit().is_none() {
-                None
-            } else {
-                Some(device.power_limit()?)
-            };
+        let original_power_limit = if self.power_service.target_limit().is_none() {
+            None
+        } else {
+            Some(device.power_limit()?)
+        };
         self.fan_service
             .set_policy(device, crate::domain::FanPolicy::Manual)?;
-        let result = (|| {
-            self.fan_service.apply_curve(device)?;
-            self.power_service.apply_limit(device)?;
-            if let Some(alert_service) = &mut self.alert_service {
-                alert_service.evaluate(device, gpu_index)?;
-            }
-            Ok(())
-        })();
+        let result = self.apply_settings(device, gpu_index);
         if result.is_err() {
             for (fan_index, policy, speed) in original_fans.into_iter().rev() {
                 if let Err(error) = device.set_fan_policy(fan_index, policy) {
@@ -122,7 +126,20 @@ impl Monitor {
                 }
             }
         }
-        result
+        result.map(|()| original_power_limit)
+    }
+
+    fn apply_settings<D: GpuDevice>(
+        &mut self,
+        device: &mut D,
+        gpu_index: u32,
+    ) -> Result<(), AppError> {
+        self.fan_service.apply_curve(device)?;
+        self.power_service.apply_limit(device)?;
+        if let Some(service) = &mut self.alert_service {
+            service.evaluate(device, gpu_index)?;
+        }
+        Ok(())
     }
 
     /// Run the control loop
@@ -144,27 +161,32 @@ impl Monitor {
                     .and_then(|device| device.uuid())
             })
             .collect::<Result<_, _>>()?;
-        let original_fans = self.capture_fan_states(manager, &gpu_uuids)?;
+        let original_fans = if self.config.dry_run {
+            Vec::new()
+        } else {
+            self.capture_fan_states(manager, &gpu_uuids)?
+        };
 
+        let mut visited = 0;
         loop {
-            match self.run_tick(manager, &gpu_uuids) {
+            match self.run_tick(manager, &gpu_uuids, &mut visited) {
                 Ok(()) => {}
                 Err(e) => {
                     log::error!("Control tick failed: {}", e);
+                    self.restore_fan_states(manager, &original_fans, visited)?;
                     if self.config.retry {
-                        self.restore_fan_states(manager, &original_fans)?;
+                        visited = 0;
                         log::info!("Retrying in {:?}...", self.config.retry_interval);
                         std::thread::sleep(self.config.retry_interval);
                         continue;
                     }
-                    self.restore_fan_states(manager, &original_fans)?;
                     return Err(e);
                 }
             }
 
             if self.config.single_use {
                 log::info!("Single-use mode: exiting after one tick");
-                self.restore_fan_states(manager, &original_fans)?;
+                self.restore_fan_states(manager, &original_fans, visited)?;
                 break;
             }
 
@@ -178,18 +200,20 @@ impl Monitor {
         &self,
         manager: &M,
         gpu_uuids: &[String],
-    ) -> Result<Vec<OriginalFanState>, AppError> {
+    ) -> Result<Vec<Vec<OriginalFanState>>, AppError> {
         let mut originals = Vec::new();
         for gpu_uuid in gpu_uuids {
             let device = manager.device_by_uuid(gpu_uuid)?;
+            let mut fans = Vec::new();
             for fan_index in 0..device.fan_count()? {
-                originals.push(OriginalFanState {
+                fans.push(OriginalFanState {
                     gpu_uuid: gpu_uuid.clone(),
                     fan_index,
                     policy: device.fan_policy(fan_index)?,
                     speed: device.fan_speed(fan_index)?,
                 });
             }
+            originals.push(fans);
         }
         Ok(originals)
     }
@@ -197,10 +221,11 @@ impl Monitor {
     fn restore_fan_states<M: GpuManager>(
         &self,
         manager: &M,
-        originals: &[OriginalFanState],
+        originals: &[Vec<OriginalFanState>],
+        visited: usize,
     ) -> Result<(), AppError> {
         let mut first_error = None;
-        for original in originals.iter().rev() {
+        for original in originals.iter().take(visited).flatten().rev() {
             match manager.device_by_uuid(&original.gpu_uuid) {
                 Ok(mut device) => {
                     let result: Result<(), crate::error::NvmlError> = (|| {
@@ -237,44 +262,34 @@ impl Monitor {
         &mut self,
         manager: &M,
         gpu_uuids: &[String],
+        visited: &mut usize,
     ) -> Result<(), AppError> {
-        let original_power_limits =
-            if self.config.dry_run || self.power_service.target_limit().is_none() {
-                Vec::new()
-            } else {
-                gpu_uuids
-                    .iter()
-                    .map(|gpu_uuid| {
-                        manager
-                            .device_by_uuid(gpu_uuid)
-                            .and_then(|device| device.power_limit())
-                            .map(|limit| (gpu_uuid.clone(), limit))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-
-        for gpu_uuid in gpu_uuids {
+        let mut applied = Vec::new();
+        for (index, gpu_uuid) in gpu_uuids.iter().enumerate() {
             let result = manager
                 .device_by_uuid(gpu_uuid)
                 .map_err(AppError::from)
                 .and_then(|mut device| {
+                    *visited = (*visited).max(index + 1);
                     let gpu_index = device.index();
-                    self.tick(&mut device, gpu_index)
+                    self.tick_with_power_baseline(&mut device, gpu_index)
                 });
-            if let Err(error) = result {
-                for (rollback_uuid, rollback_limit) in original_power_limits.iter().rev() {
-                    let rollback = manager
-                        .device_by_uuid(rollback_uuid)
-                        .and_then(|mut device| device.set_power_limit(*rollback_limit));
-                    if let Err(rollback_error) = rollback {
-                        log::error!(
-                            "Failed to roll back GPU {} power limit: {}",
-                            rollback_uuid,
-                            rollback_error
-                        );
+            match result {
+                Ok(Some(limit)) => applied.push((gpu_uuid.as_str(), limit)),
+                Ok(None) => {}
+                Err(error) => {
+                    for (uuid, limit) in applied.into_iter().rev() {
+                        if let Err(rollback_error) = manager
+                            .device_by_uuid(uuid)
+                            .and_then(|mut device| device.set_power_limit(limit))
+                        {
+                            log::error!(
+                                "Failed to roll back GPU {uuid} power limit: {rollback_error}"
+                            );
+                        }
                     }
+                    return Err(error);
                 }
-                return Err(error);
             }
         }
         Ok(())
@@ -307,6 +322,34 @@ mod tests {
         let config = MonitorConfig::default();
         let monitor = Monitor::new(config);
         assert!(!monitor.config().dry_run);
+    }
+
+    #[test]
+    fn dry_run_never_calls_a_setter_on_success_failure_or_retry() {
+        for (limit, retry, expect_success) in
+            [(250, false, true), (500, false, false), (250, true, true)]
+        {
+            let manager = MockManager::new(1);
+            let device = manager.device_by_index(0).unwrap();
+            device
+                .fail_next_power_constraints
+                .store(retry, std::sync::atomic::Ordering::Relaxed);
+            let mut monitor = Monitor::new(MonitorConfig {
+                dry_run: true,
+                single_use: true,
+                retry,
+                retry_interval: Duration::from_millis(1),
+                power_limit: Some(PowerLimit::from_watts(limit)),
+                ..MonitorConfig::default()
+            });
+            assert_eq!(monitor.run(&manager, &[0]).is_ok(), expect_success);
+            assert_eq!(
+                device
+                    .setter_calls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+        }
     }
 
     #[test]
@@ -361,6 +404,36 @@ mod tests {
             ..MonitorConfig::default()
         });
         assert!(monitor.run(&manager, &[0]).is_err());
+    }
+
+    #[test]
+    fn batch_failure_restores_completed_power_changes_and_skips_unvisited_devices() {
+        use std::sync::atomic::Ordering;
+        let manager = MockManager::new(3);
+        manager
+            .device_by_index(1)
+            .unwrap()
+            .fail_next_power_constraints
+            .store(true, Ordering::Relaxed);
+        let mut monitor = Monitor::new(MonitorConfig {
+            retry: false,
+            single_use: true,
+            power_limit: Some(PowerLimit::from_watts(250)),
+            ..MonitorConfig::default()
+        });
+        assert!(monitor.run(&manager, &[0, 1, 2]).is_err());
+        assert_eq!(
+            manager.device_by_index(0).unwrap().power_limit().unwrap(),
+            PowerLimit::from_watts(300)
+        );
+        assert_eq!(
+            manager
+                .device_by_index(2)
+                .unwrap()
+                .setter_calls
+                .load(Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]

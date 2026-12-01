@@ -22,6 +22,10 @@ pub struct MockDevice {
     index: u32,
     name: String,
     uuid: String,
+    #[cfg(test)]
+    pub(crate) setter_calls: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) fail_next_power_constraints: Arc<AtomicBool>,
     fail_uuid_reads: Arc<AtomicBool>,
     temperature: Arc<RwLock<Temperature>>,
     fan_speeds: Arc<Mutex<HashMap<u32, FanSpeed>>>,
@@ -49,6 +53,10 @@ impl MockDevice {
             index,
             name: format!("Mock GPU {}", index),
             uuid: format!("GPU-MOCK-{:04}", index),
+            #[cfg(test)]
+            setter_calls: Default::default(),
+            #[cfg(test)]
+            fail_next_power_constraints: Default::default(),
             fail_uuid_reads: Arc::new(AtomicBool::new(false)),
             temperature: Arc::new(RwLock::new(Temperature::new(45))),
             fan_speeds: Arc::new(Mutex::new(fan_speeds)),
@@ -77,6 +85,11 @@ impl MockDevice {
     /// Set the mock temperature
     pub fn set_temperature(&self, temp: Temperature) {
         *self.temperature.write().unwrap() = temp;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_fan_reading(&self, fan_index: u32) {
+        self.fan_speeds.lock().unwrap().remove(&fan_index);
     }
 
     /// Configure UUID reads to fail, for exercising downstream error paths.
@@ -156,6 +169,8 @@ impl GpuDevice for MockDevice {
     }
 
     fn set_acoustic_limit(&mut self, temp: Temperature) -> Result<(), NvmlError> {
+        #[cfg(test)]
+        self.setter_calls.fetch_add(1, Ordering::Relaxed);
         let mut limits = self.acoustic_limits.write().unwrap();
         if !limits.is_valid(temp) {
             return Err(NvmlError::InvalidArgument(format!(
@@ -181,6 +196,8 @@ impl GpuDevice for MockDevice {
     }
 
     fn set_fan_speed(&mut self, fan_idx: u32, speed: FanSpeed) -> Result<(), NvmlError> {
+        #[cfg(test)]
+        self.setter_calls.fetch_add(1, Ordering::Relaxed);
         if fan_idx >= self.fan_count {
             return Err(NvmlError::InvalidArgument(format!(
                 "Fan {} not found (count: {})",
@@ -206,6 +223,8 @@ impl GpuDevice for MockDevice {
     }
 
     fn set_fan_policy(&mut self, fan_idx: u32, policy: FanPolicy) -> Result<(), NvmlError> {
+        #[cfg(test)]
+        self.setter_calls.fetch_add(1, Ordering::Relaxed);
         if fan_idx >= self.fan_count {
             return Err(NvmlError::InvalidArgument(format!(
                 "Fan {} not found (count: {})",
@@ -239,10 +258,19 @@ impl GpuDevice for MockDevice {
     }
 
     fn power_constraints(&self) -> Result<PowerConstraints, NvmlError> {
+        #[cfg(test)]
+        if self
+            .fail_next_power_constraints
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(NvmlError::GpuLost);
+        }
         Ok(self.power_constraints)
     }
 
     fn set_power_limit(&mut self, limit: PowerLimit) -> Result<(), NvmlError> {
+        #[cfg(test)]
+        self.setter_calls.fetch_add(1, Ordering::Relaxed);
         if !self.power_constraints.contains(&limit) {
             return Err(NvmlError::InvalidArgument(format!(
                 "Power limit {} out of range",
@@ -417,6 +445,24 @@ impl GpuManager for MockManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_watts_can_cross_an_alert_threshold() {
+        use crate::alerts::{AlertManager, AlertRule, AlertSeverity, Condition, MetricType};
+        let mut device = MockDevice::new(0);
+        device.power_usage = PowerLimit::from_milliwatts(150_625);
+        let mut manager = AlertManager::default();
+        manager.add_rule(AlertRule::new(
+            "power".into(),
+            "power".into(),
+            MetricType::PowerUsage,
+            Condition::GreaterThan(150.5),
+            AlertSeverity::Warning,
+        ));
+        let fired = manager.evaluate(&device, 0).unwrap();
+        assert_eq!(fired.len(), 1);
+        assert_eq!(fired[0].current_value, 150.625);
+    }
 
     #[test]
     fn test_mock_device_creation() {

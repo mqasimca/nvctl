@@ -51,11 +51,21 @@ impl GpuSelector {
 
 /// Resolve a selector to concrete device indices and reject an empty result.
 pub fn select_gpu_indices<M: GpuManager>(manager: &M, selector: &GpuSelector) -> Result<Vec<u32>> {
-    let indices = match selector {
-        GpuSelector::All => (0..manager.device_count()?).collect(),
+    Ok(select_devices(manager, selector)?
+        .into_iter()
+        .map(|device| device.index())
+        .collect())
+}
+
+/// Keep the device handle used to match the selector even if NVML indices change.
+pub fn select_devices<'a, M: GpuManager>(
+    manager: &'a M,
+    selector: &GpuSelector,
+) -> Result<Vec<M::Device<'a>>> {
+    let devices = match selector {
+        GpuSelector::All => manager.all_devices()?,
         GpuSelector::Index(index) => {
-            manager.device_by_index(*index)?;
-            vec![*index]
+            vec![manager.device_by_index(*index)?]
         }
         GpuSelector::Name(name) => {
             let needle = name.to_lowercase();
@@ -63,18 +73,19 @@ pub fn select_gpu_indices<M: GpuManager>(manager: &M, selector: &GpuSelector) ->
             for index in 0..manager.device_count()? {
                 let device = manager.device_by_index(index)?;
                 if device.name()?.to_lowercase().contains(&needle) {
-                    matches.push(index);
+                    matches.push(device);
                 }
             }
-            match matches.as_slice() {
-                [] => return Err(AppError::GpuNotFound(format!("name contains '{}'", name))),
-                [index] => vec![*index],
+            match matches.len() {
+                0 => return Err(AppError::GpuNotFound(format!("name contains '{}'", name))),
+                1 => matches,
                 _ => {
                     return Err(ConfigError::InvalidValue {
                         key: "gpu.name".to_string(),
                         message: format!(
                             "'{}' matches multiple GPU indices {:?}; use --gpu or --gpu-uuid",
-                            name, matches
+                            name,
+                            matches.iter().map(GpuDevice::index).collect::<Vec<_>>()
                         ),
                     }
                     .into())
@@ -89,15 +100,22 @@ pub fn select_gpu_indices<M: GpuManager>(manager: &M, selector: &GpuSelector) ->
                 }
                 other => AppError::Nvml(other),
             })?;
-            vec![device.index()]
+            vec![device]
         }
     };
 
-    if indices.is_empty() {
+    if devices.is_empty() {
         Err(AppError::NoGpusFound)
     } else {
-        Ok(indices)
+        Ok(devices)
     }
+}
+
+pub fn select_gpu_uuids<M: GpuManager>(manager: &M, selector: &GpuSelector) -> Result<Vec<String>> {
+    select_devices(manager, selector)?
+        .into_iter()
+        .map(|device| Ok(device.uuid()?))
+        .collect()
 }
 
 /// Resolve selected indices to stable UUIDs before a controller captures state.
@@ -128,6 +146,23 @@ mod tests {
             select_gpu_indices(&manager, &GpuSelector::Uuid("GPU-MOCK-0001".into())).unwrap(),
             vec![1]
         );
+    }
+
+    #[test]
+    fn uuid_and_name_stay_on_the_original_handle_when_indices_change() {
+        let manager = MockManager::with_devices(vec![
+            MockDevice::new(1).with_name("first"),
+            MockDevice::new(0).with_name("second"),
+        ]);
+        for selector in [
+            GpuSelector::Uuid("GPU-MOCK-0000".into()),
+            GpuSelector::Name("second".into()),
+        ] {
+            assert_eq!(
+                select_gpu_uuids(&manager, &selector).unwrap(),
+                ["GPU-MOCK-0000"]
+            );
+        }
     }
 
     #[test]

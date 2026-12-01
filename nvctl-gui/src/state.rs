@@ -267,9 +267,36 @@ impl AppState {
     }
 
     /// Replace the discovered GPU list without losing the selected physical GPU.
-    pub fn replace_gpus_preserving_selection(&mut self, gpus: Vec<GpuState>) {
+    pub fn replace_gpus_preserving_selection(&mut self, mut gpus: Vec<GpuState>) {
         let selected_uuid = self.current_gpu().map(|gpu| gpu.info.uuid.clone());
         self.save_current_gpu_editor();
+        for gpu in &mut gpus {
+            if let Some(old) = self
+                .gpus
+                .iter_mut()
+                .find(|old| old.info.uuid == gpu.info.uuid)
+            {
+                if old.last_update > gpu.last_update && !old.sample_times.is_empty() {
+                    // Polls refresh telemetry, while discovery also refreshes device capabilities.
+                    old.power_constraints = gpu.power_constraints;
+                    old.thresholds = gpu.thresholds;
+                    std::mem::swap(&mut gpu.info, &mut old.info);
+                    old.info.index = old.index;
+                    old.info.fan_count = old.fan_speeds.len() as u32;
+                    old.info.name.clone_from(&gpu.info.name);
+                    std::mem::swap(gpu, old);
+                    continue;
+                }
+                let has_new_sample = !gpu.sample_times.is_empty();
+                std::mem::swap(&mut gpu.sample_times, &mut old.sample_times);
+                std::mem::swap(&mut gpu.temp_history, &mut old.temp_history);
+                std::mem::swap(&mut gpu.power_history, &mut old.power_history);
+                std::mem::swap(&mut gpu.gpu_util_history, &mut old.gpu_util_history);
+                if has_new_sample {
+                    gpu.record_sample();
+                }
+            }
+        }
         self.gpus = gpus;
         self.selected_gpu = selected_uuid
             .as_deref()
@@ -286,7 +313,7 @@ impl AppState {
     /// Update one GPU's persisted editor curve, including the visible buffers when selected.
     pub fn set_gpu_editor_curve(
         &mut self,
-        gpu_index: u32,
+        gpu_uuid: &str,
         fan_count: usize,
         fan_index: usize,
         curve: FanCurve,
@@ -296,21 +323,19 @@ impl AppState {
             return;
         }
 
-        let Some(gpu_uuid) = self
-            .gpus
-            .iter()
-            .find(|gpu| gpu.index == gpu_index)
-            .map(|gpu| gpu.info.uuid.clone())
-        else {
-            return;
-        };
-        let editor = self.gpu_editor_states.entry(gpu_uuid).or_default();
+        let editor = self
+            .gpu_editor_states
+            .entry(gpu_uuid.to_owned())
+            .or_default();
         editor.editing_curves.resize(fan_count, None);
         editor.curve_control_enabled.resize(fan_count, false);
         editor.editing_curves[fan_index] = Some(curve.clone());
         editor.curve_control_enabled[fan_index] = enabled;
 
-        if self.current_gpu().map(|gpu| gpu.index) == Some(gpu_index) {
+        if self
+            .current_gpu()
+            .is_some_and(|gpu| gpu.info.uuid == gpu_uuid)
+        {
             self.init_curves_for_gpu(fan_count);
             self.editing_curves[fan_index] = Some(curve);
             self.curve_control_enabled[fan_index] = enabled;
@@ -318,20 +343,15 @@ impl AppState {
     }
 
     /// Set or clear a GPU's unapplied power limit editor value.
-    pub fn set_gpu_pending_power(&mut self, gpu_index: u32, limit: Option<PowerLimit>) {
-        let Some(gpu_uuid) = self
-            .gpus
-            .iter()
-            .find(|gpu| gpu.index == gpu_index)
-            .map(|gpu| gpu.info.uuid.clone())
-        else {
-            return;
-        };
+    pub fn set_gpu_pending_power(&mut self, gpu_uuid: &str, limit: Option<PowerLimit>) {
         self.gpu_editor_states
-            .entry(gpu_uuid)
+            .entry(gpu_uuid.to_owned())
             .or_default()
             .pending_power_limit = limit;
-        if self.current_gpu().map(|gpu| gpu.index) == Some(gpu_index) {
+        if self
+            .current_gpu()
+            .is_some_and(|gpu| gpu.info.uuid == gpu_uuid)
+        {
             self.pending_power_limit = limit;
         }
     }
@@ -376,12 +396,12 @@ impl AppState {
         self.init_curves_for_gpu(fan_count);
     }
 
-    /// Get GPU indices to apply settings to (respects linked_gpus mode)
-    pub fn target_gpu_indices(&self) -> Vec<u32> {
+    /// Get physical GPU UUIDs to apply settings to (respects linked_gpus mode)
+    pub fn target_gpu_uuids(&self) -> Vec<String> {
         if self.linked_gpus {
-            self.gpus.iter().map(|g| g.index).collect()
+            self.gpus.iter().map(|g| g.info.uuid.clone()).collect()
         } else if let Some(gpu) = self.current_gpu() {
-            vec![gpu.index]
+            vec![gpu.info.uuid.clone()]
         } else {
             vec![]
         }
@@ -403,7 +423,6 @@ impl AppState {
             .iter()
             .map(|g| g.temperature.as_celsius())
             .collect();
-        let powers: Vec<u32> = self.gpus.iter().map(|g| g.power_usage.as_watts()).collect();
 
         MultiGpuSummary {
             count: self.gpus.len(),
@@ -414,7 +433,11 @@ impl AppState {
                 .map(|temperature| i64::from(*temperature))
                 .sum::<i64>()
                 / temps.len() as i64) as i32,
-            total_power: powers.iter().copied().fold(0u32, u32::saturating_add),
+            total_power: self
+                .gpus
+                .iter()
+                .map(|gpu| gpu.power_usage.as_watts_f64())
+                .sum(),
         }
     }
 }
@@ -431,7 +454,7 @@ pub struct MultiGpuSummary {
     /// Average temperature
     pub avg_temp: i32,
     /// Total power usage
-    pub total_power: u32,
+    pub total_power: f64,
 }
 
 /// State for a single GPU
@@ -511,6 +534,8 @@ pub struct GpuState {
 
     /// Last update timestamp
     pub last_update: Instant,
+    pub poll_failed: bool,
+    pub sample_times: VecDeque<Instant>,
 }
 
 impl GpuState {
@@ -542,6 +567,8 @@ impl GpuState {
             decoder_util: None,
             health_score: None,
             last_update: Instant::now(),
+            poll_failed: false,
+            sample_times: VecDeque::new(),
         }
     }
 
@@ -549,6 +576,7 @@ impl GpuState {
     pub fn update_from_snapshot(&mut self, snapshot: GpuStateSnapshot) {
         self.temperature = snapshot.temperature;
         self.fan_speeds = snapshot.fan_speeds;
+        self.info.fan_count = self.fan_speeds.len() as u32;
         self.fan_policies = snapshot.fan_policies;
         self.power_usage = snapshot.power_usage;
         self.power_limit = snapshot.power_limit;
@@ -565,13 +593,25 @@ impl GpuState {
         self.health_score = snapshot.health_score;
         self.last_update = snapshot.timestamp;
 
-        // Add to history
-        self.temp_history
-            .push(snapshot.temperature.as_celsius() as f32);
+        self.poll_failed = false;
+        self.record_sample();
+    }
+
+    fn record_sample(&mut self) {
+        if self.sample_times.len() == MAX_HISTORY_LEN {
+            self.sample_times.pop_front();
+        }
+        self.sample_times.push_back(self.last_update);
+        self.temp_history.push(self.temperature.as_celsius() as f32);
         self.power_history
-            .push(snapshot.power_usage.as_watts() as f32);
+            .push(self.power_usage.as_watts_f64() as f32);
         self.gpu_util_history
-            .push(snapshot.utilization.gpu_percent() as f32);
+            .push(self.utilization.gpu_percent() as f32);
+    }
+
+    pub fn stale_age_seconds(&self, now: Instant) -> Option<u64> {
+        self.poll_failed
+            .then(|| now.saturating_duration_since(self.last_update).as_secs())
     }
 
     /// Get average fan speed across all fans
@@ -769,6 +809,125 @@ mod tests {
             health_score: None,
             timestamp: Instant::now(),
         }
+    }
+
+    #[test]
+    fn summary_sums_fractional_power_across_devices() {
+        let mut state = AppState::new();
+        assert_eq!(state.all_gpus_summary().total_power, 0.0);
+        for index in 0..2 {
+            let mut gpu = GpuState::new(GpuInfo::new(index, "mock".into(), index.to_string()));
+            gpu.power_usage = PowerLimit::from_milliwatts(10_750);
+            state.gpus.push(gpu);
+        }
+        assert_eq!(state.all_gpus_summary().total_power, 21.5);
+    }
+
+    #[test]
+    fn unlinked_controls_and_edits_follow_uuid_when_indices_temporarily_overlap() {
+        let mut state = AppState::new();
+        for uuid in ["first", "second"] {
+            state
+                .gpus
+                .push(GpuState::new(GpuInfo::new(0, uuid.into(), uuid.into())));
+        }
+        state.selected_gpu = 1;
+        state.linked_gpus = false;
+        assert_eq!(state.target_gpu_uuids(), ["second"]);
+        state.set_gpu_pending_power("first", Some(PowerLimit::from_watts(100)));
+        state.set_gpu_editor_curve("first", 1, 0, FanCurve::default(), true);
+        assert!(state.pending_power_limit.is_none());
+        assert!(state.editing_curves.is_empty());
+        state.set_gpu_editor_curve("second", 1, 0, FanCurve::default(), true);
+        assert!(state.is_curve_enabled(0));
+        state.linked_gpus = true;
+        assert_eq!(state.target_gpu_uuids(), ["first", "second"]);
+    }
+
+    #[test]
+    fn successful_sample_clears_stale_age_and_keeps_history_bounded() {
+        let start = Instant::now();
+        let mut gpu = GpuState::new(GpuInfo::new(0, "mock".into(), "uuid".into()));
+        for i in 0..=MAX_HISTORY_LEN {
+            let mut next = snapshot(0, 0);
+            next.timestamp = start + std::time::Duration::from_secs(i as u64);
+            gpu.update_from_snapshot(next);
+        }
+        assert_eq!(gpu.sample_times.len(), MAX_HISTORY_LEN);
+        assert_eq!(
+            gpu.sample_times.front(),
+            Some(&(start + std::time::Duration::from_secs(1)))
+        );
+        gpu.poll_failed = true;
+        let now = gpu.last_update + std::time::Duration::from_secs(8);
+        assert_eq!(gpu.stale_age_seconds(now), Some(8));
+        let mut next = snapshot(0, 0);
+        next.timestamp = now;
+        gpu.update_from_snapshot(next);
+        assert_eq!(gpu.stale_age_seconds(now), None);
+    }
+
+    #[test]
+    fn refresh_finishing_after_a_newer_poll_keeps_the_newer_reading_and_history() {
+        let info = GpuInfo::new(0, "mock".into(), "uuid".into());
+        let mut discovery = GpuState::new(info.clone().with_driver_version("new driver".into()));
+        let limit = PowerLimit::from_watts(200);
+        discovery.power_constraints = Some(PowerConstraints::new(limit, limit, limit));
+        discovery.thresholds.slowdown = Some(Temperature::new(85));
+        discovery.update_from_snapshot(snapshot(0, 1));
+        assert_eq!(discovery.info.fan_count, 1);
+        let mut current = GpuState::new(GpuInfo::new(1, "renamed".into(), info.uuid));
+        let mut newer = snapshot(0, 2);
+        newer.timestamp = discovery.last_update + Duration::from_secs(1);
+        newer.temperature = Temperature::new(65);
+        newer.power_usage = PowerLimit::from_milliwatts(15_625);
+        current.update_from_snapshot(newer);
+        let mut state = AppState::new();
+        state.gpus.push(current);
+        state.replace_gpus_preserving_selection(vec![discovery]);
+        assert_eq!(state.gpus[0].temperature.as_celsius(), 65);
+        assert_eq!(state.gpus[0].power_history.data().back(), Some(&15.625));
+        assert_eq!(
+            state.gpus[0].info.driver_version.as_deref(),
+            Some("new driver")
+        );
+        assert_eq!(state.gpus[0].info.index, 1);
+        assert_eq!(state.gpus[0].info.name, "renamed");
+        assert_eq!(state.gpus[0].info.fan_count, 2);
+        assert_eq!(
+            state.gpus[0].thresholds.slowdown,
+            Some(Temperature::new(85))
+        );
+        assert_eq!(state.gpus[0].power_constraints.unwrap().max, limit);
+        assert_eq!(state.gpus[0].sample_times.len(), 1);
+    }
+
+    #[test]
+    fn refresh_preserves_only_matching_uuid_history_and_appends_the_new_sample() {
+        let mut state = AppState::new();
+        let start = Instant::now();
+        let sample = |uuid: &str, index, time, temperature| {
+            let mut gpu = GpuState::new(GpuInfo::new(index, uuid.into(), uuid.into()));
+            let mut read = snapshot(index, 0);
+            read.timestamp = time;
+            read.temperature = Temperature::new(temperature);
+            gpu.update_from_snapshot(read);
+            gpu
+        };
+        state.gpus = vec![sample("a", 0, start, 40), sample("b", 1, start, 80)];
+        let later = start + std::time::Duration::from_secs(3);
+        state.replace_gpus_preserving_selection(vec![
+            sample("b", 0, later, 81),
+            sample("c", 1, later, 50),
+        ]);
+        assert_eq!(state.gpus[0].sample_times, [start, later]);
+        assert_eq!(
+            state.gpus[0].temp_history.data(),
+            &VecDeque::from([80.0, 81.0])
+        );
+        assert_eq!(state.gpus[0].power_history.len(), 2);
+        assert_eq!(state.gpus[0].gpu_util_history.len(), 2);
+        assert_eq!(state.gpus[1].sample_times, [later]);
     }
 
     #[test]

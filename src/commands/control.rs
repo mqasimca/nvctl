@@ -4,17 +4,16 @@
 
 use crate::cli::args::{ControlArgs, OutputFormat};
 use crate::cli::output::{print_output, Message};
-use crate::commands::runtime::install_shutdown_handler;
-use crate::commands::selection::{select_gpu_indices, GpuSelector};
+use crate::commands::runtime::{install_shutdown_handler, wait_while_running};
+use crate::commands::selection::{select_devices, GpuSelector};
 use crate::config::{Config, FanConfig};
 use crate::domain::{FanCurve, FanCurvePoint, FanPolicy, FanSpeed, PowerLimit, Temperature};
 use crate::error::{AppError, ConfigError, DomainError, Result};
 use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
 use crate::services::GpuMutationGuard;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 struct ControlTarget {
@@ -148,8 +147,7 @@ pub fn run_control(
     }
 
     // Determine which GPUs to control
-    let indices = select_gpu_indices(&manager, selector)?;
-    let targets = resolve_control_targets(&manager, &indices)?;
+    let targets = resolve_control_targets(&manager, selector)?;
     let target_uuids = targets
         .iter()
         .map(|target| target.gpu_uuid.clone())
@@ -249,14 +247,13 @@ pub fn run_control(
 
 fn resolve_control_targets<M: GpuManager>(
     manager: &M,
-    indices: &[u32],
+    selector: &GpuSelector,
 ) -> Result<Vec<ControlTarget>> {
-    indices
-        .iter()
-        .map(|selected_index| {
-            let device = manager.device_by_index(*selected_index)?;
+    select_devices(manager, selector)?
+        .into_iter()
+        .map(|device| {
             Ok(ControlTarget {
-                selected_index: *selected_index,
+                selected_index: device.index(),
                 gpu_uuid: device.uuid()?,
             })
         })
@@ -315,22 +312,6 @@ fn acquire_manual_fans<'manager, M: GpuManager>(
     Ok(())
 }
 
-fn wait_while_running(running: &AtomicBool, duration: Duration) {
-    let Some(deadline) = Instant::now().checked_add(duration) else {
-        while running.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(100));
-        }
-        return;
-    };
-    while running.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        thread::sleep((deadline - now).min(Duration::from_millis(100)));
-    }
-}
-
 /// Execute a single control tick
 fn control_tick<M: GpuManager>(
     manager: &M,
@@ -348,16 +329,6 @@ fn control_tick<M: GpuManager>(
         let device = manager.device_by_uuid(&target.gpu_uuid)?;
         let label = format!("{} ({})", target.selected_index, target.gpu_uuid);
         let temp = device.temperature()?.as_celsius();
-        let target_speed = curve.speed_for_temperature(temp);
-        if verbose {
-            log::info!(
-                "GPU {}: temp={}°C, target_speed={}%",
-                label,
-                temp,
-                target_speed.as_percentage()
-            );
-        }
-
         let fan_count = device.fan_count()?;
         if fan_count == 0 {
             return Err(crate::error::NvmlError::FanControlNotAvailable.into());
@@ -366,6 +337,14 @@ fn control_tick<M: GpuManager>(
             .map(|fan_index| device.fan_speed(fan_index).map(|speed| (fan_index, speed)))
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
+        let target_speed = fan_speeds
+            .iter()
+            .map(|(_, speed)| curve.controlled_speed(temp, *speed))
+            .max()
+            .ok_or(crate::error::NvmlError::FanControlNotAvailable)?;
+        if verbose {
+            log::info!("GPU {label}: temp={temp}°C, target_speed={target_speed}");
+        }
         let old_power_limit = if let Some(limit) = power_limit {
             limit.validate(&device.power_constraints()?)?;
             Some(device.power_limit()?)
@@ -495,7 +474,12 @@ fn rollback_control_tick<M: GpuManager>(manager: &M, rollback: Vec<ControlRollba
 /// Parse fan curve from command line arguments
 fn parse_fan_curve(args: &ControlArgs, config: &FanConfig) -> Result<FanCurve> {
     if args.speed_pairs.is_empty() {
-        return config.to_fan_curve().map_err(AppError::Domain);
+        return FanConfig {
+            default_speed: args.default_speed.unwrap_or(config.default_speed),
+            ..config.clone()
+        }
+        .to_fan_curve()
+        .map_err(AppError::Domain);
     }
 
     let mut points = Vec::with_capacity(args.speed_pairs.len());
@@ -528,7 +512,9 @@ fn parse_fan_curve(args: &ControlArgs, config: &FanConfig) -> Result<FanCurve> {
     }
 
     let default_speed = FanSpeed::new(args.default_speed.unwrap_or(config.default_speed))?;
-    FanCurve::new(points, default_speed).map_err(AppError::Domain)
+    FanCurve::new(points, default_speed)
+        .map(|curve| curve.with_hysteresis(config.hysteresis_celsius))
+        .map_err(AppError::Domain)
 }
 
 #[cfg(test)]
@@ -538,7 +524,7 @@ mod tests {
 
     #[test]
     fn test_parse_fan_curve_empty() {
-        let args = ControlArgs {
+        let mut args = ControlArgs {
             interval: Some(5),
             single_use: false,
             retry: false,
@@ -548,8 +534,19 @@ mod tests {
             power_limit: None,
         };
 
-        let curve = parse_fan_curve(&args, &FanConfig::default()).unwrap();
-        assert!(!curve.points().is_empty()); // Default curve
+        let config = FanConfig {
+            hysteresis_celsius: 3,
+            ..FanConfig::default()
+        };
+        let curve = parse_fan_curve(&args, &config).unwrap();
+        assert_eq!(curve.hysteresis_celsius(), 3);
+        assert_eq!(curve.points(), config.to_fan_curve().unwrap().points());
+        args.default_speed = Some(15);
+        let curve = parse_fan_curve(&args, &config).unwrap();
+        assert_eq!(curve.default_speed().as_percentage(), 15);
+        assert_eq!(curve.hysteresis_celsius(), 3);
+        args.default_speed = Some(99);
+        assert!(parse_fan_curve(&args, &config).is_err());
     }
 
     #[test]
@@ -568,7 +565,12 @@ mod tests {
             power_limit: None,
         };
 
-        let curve = parse_fan_curve(&args, &FanConfig::default()).unwrap();
+        let config = FanConfig {
+            hysteresis_celsius: 3,
+            ..FanConfig::default()
+        };
+        let curve = parse_fan_curve(&args, &config).unwrap();
+        assert_eq!(curve.hysteresis_celsius(), 3);
         assert_eq!(curve.points().len(), 3);
         assert_eq!(curve.default_speed().as_percentage(), 20);
     }
@@ -604,9 +606,22 @@ mod tests {
     }
 
     #[test]
+    fn control_holds_and_releases_the_previous_step_across_ticks() {
+        let manager = MockManager::new(1);
+        let device = manager.device_by_index(0).unwrap();
+        let targets = resolve_control_targets(&manager, &GpuSelector::Index(0)).unwrap();
+        let curve = FanCurve::default().with_hysteresis(3);
+        for (temp, expected) in [(75, 80), (73, 80), (71, 50)] {
+            device.set_temperature(Temperature::new(temp));
+            control_tick(&manager, &targets, &curve, None, None, false, false).unwrap();
+            assert_eq!(device.fan_speed(1).unwrap().as_percentage(), expected);
+        }
+    }
+
+    #[test]
     fn control_targets_and_policy_restoration_use_stable_uuids() {
         let manager = MockManager::new(1);
-        let targets = resolve_control_targets(&manager, &[0]).unwrap();
+        let targets = resolve_control_targets(&manager, &GpuSelector::Index(0)).unwrap();
         assert_eq!(targets[0].gpu_uuid, "GPU-MOCK-0000");
 
         let mut guard = FanPolicyGuard::new(&manager);
@@ -632,7 +647,7 @@ mod tests {
         device.set_fan_speed(0, original_speed).unwrap();
         drop(device);
 
-        let targets = resolve_control_targets(&manager, &[0]).unwrap();
+        let targets = resolve_control_targets(&manager, &GpuSelector::Index(0)).unwrap();
         let mut guard = FanPolicyGuard::new(&manager);
         acquire_manual_fans(&manager, &targets, &mut guard).unwrap();
         manager

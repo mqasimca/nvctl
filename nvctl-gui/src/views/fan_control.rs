@@ -438,7 +438,20 @@ fn view_curve_section<'a>(
         .unwrap_or_default();
 
     // Curve editor canvas
-    let editor = FanCurveEditor::new(curve).with_current_temp(gpu.temperature.as_celsius());
+    let margin = curve.hysteresis_celsius();
+    let hysteresis = row![
+        text("Downward hysteresis").size(font_size::SM),
+        slider(0..=i32::from(margin.max(15)), i32::from(margin), |value| {
+            Message::FanControl(FanControlMessage::HysteresisChanged(value as u8))
+        }),
+        text(format!("{margin} °C")),
+    ]
+    .spacing(spacing::SM)
+    .align_y(Alignment::Center);
+    let editor = FanCurveEditor::new(curve).with_operating_point(
+        gpu.temperature.as_celsius(),
+        gpu.fan_speeds.get(selected_fan).copied(),
+    );
     let canvas: Element<'_, Message> = Canvas::new(editor)
         .width(Length::Fill)
         .height(Length::Fixed(250.0))
@@ -521,6 +534,7 @@ fn view_curve_section<'a>(
             fan_selector,
             canvas,
             presets,
+            hysteresis,
             curve_toggle,
             apply_row
         ]

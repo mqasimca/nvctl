@@ -233,7 +233,8 @@ impl CurveDaemon {
                         match monitor.poll_fan_control_by_uuid(&config.gpu_uuid, config.fan_index) {
                             Ok((temperature, current_speed, policy)) => {
                                 let temp = temperature.as_celsius();
-                                let target_speed = config.curve.speed_for_temperature(temp);
+                                let target_speed =
+                                    config.curve.controlled_speed(temp, current_speed);
                                 let target_pct = target_speed.as_percentage();
                                 let last =
                                     state_guard.last_speed(&config.gpu_uuid, config.fan_index);
@@ -448,7 +449,11 @@ pub fn run_daemon_standalone(config_path: Option<&str>) -> Result<(), String> {
     }
 
     // Detect GPUs
-    let gpus = monitor.detect_gpus();
+    let inventory = monitor.detect_gpus()?;
+    for error in inventory.errors {
+        log::warn!("{error}");
+    }
+    let gpus = inventory.gpus;
     if gpus.is_empty() {
         return Err("No GPUs found".to_string());
     }

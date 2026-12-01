@@ -4,10 +4,10 @@
 
 use crate::cli::args::{OutputFormat, ProcessTypeFilter, ProcessesArgs};
 use crate::cli::output::{OutputWriter, ProcessEntry, ProcessListOutput};
-use crate::commands::selection::{select_gpu_indices, GpuSelector};
+use crate::commands::selection::{select_devices, GpuSelector};
 use crate::domain::{GpuProcess, ProcessList, ProcessType};
 use crate::error::Result;
-use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
+use crate::nvml::{GpuDevice, NvmlManager};
 
 /// Execute the processes command
 pub fn run_processes(
@@ -18,11 +18,11 @@ pub fn run_processes(
     let manager = NvmlManager::new()?;
 
     // Determine which GPUs to check
-    let indices = select_gpu_indices(&manager, selector)?;
+    let devices = select_devices(&manager, selector)?;
     let mut writer = OutputWriter::new(format);
 
-    for &idx in &indices {
-        let device = manager.device_by_index(idx)?;
+    for device in devices {
+        let idx = device.index();
         let info = device.info()?;
         let process_list = device.running_processes()?;
 

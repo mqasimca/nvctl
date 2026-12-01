@@ -4,24 +4,24 @@
 
 use crate::cli::args::OutputFormat;
 use crate::cli::output::{HealthStatus, OutputWriter};
-use crate::commands::selection::{select_gpu_indices, GpuSelector};
+use crate::commands::selection::{select_devices, GpuSelector};
 use crate::domain::{EccMode, ThrottleReasons};
 use crate::error::{NvmlError, Result};
 use crate::health::{system_uptime_seconds, HealthCalculator, HealthParams};
-use crate::nvml::{GpuDevice, GpuManager, NvmlManager};
+use crate::nvml::{GpuDevice, NvmlManager};
 
 /// Execute the health command
 pub fn run_health(format: OutputFormat, selector: &GpuSelector) -> Result<()> {
     let manager = NvmlManager::new()?;
 
     // Determine which GPUs to check
-    let indices = select_gpu_indices(&manager, selector)?;
+    let devices = select_devices(&manager, selector)?;
 
     let calculator = HealthCalculator::default();
     let mut output = OutputWriter::new(format);
 
-    for idx in indices {
-        let device = manager.device_by_index(idx)?;
+    for device in devices {
+        let idx = device.index();
         let info = device.info()?;
 
         // Gather metrics for health calculation

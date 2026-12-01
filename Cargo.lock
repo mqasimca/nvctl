@@ -2473,7 +2473,7 @@ dependencies = [
 
 [[package]]
 name = "nvctl"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "clap 4.5.53",
@@ -2483,7 +2483,6 @@ dependencies = [
  "env_logger",
  "fs2",
  "globset",
- "libloading 0.8.9",
  "log",
  "nvml-wrapper",
  "nvml-wrapper-sys",
@@ -2496,7 +2495,7 @@ dependencies = [
 
 [[package]]
 name = "nvctl-gui"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "clap 4.5.53",

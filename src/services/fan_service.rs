@@ -21,12 +21,23 @@ impl FanService {
     /// Apply the fan curve to a device
     pub fn apply_curve<D: GpuDevice>(&self, device: &mut D) -> Result<FanSpeed, ServiceError> {
         let temp = device.temperature()?;
-        let target_speed = self.curve.speed_for_temperature(temp.as_celsius());
         let fan_count = device.fan_count()?;
         if fan_count == 0 {
             return Err(crate::error::NvmlError::FanControlNotAvailable.into());
         }
 
+        let old_speeds: Vec<_> = if self.dry_run && self.curve.hysteresis_celsius() == 0 {
+            Vec::new()
+        } else {
+            (0..fan_count)
+                .map(|fan_index| device.fan_speed(fan_index).map(|speed| (fan_index, speed)))
+                .collect::<Result<_, _>>()?
+        };
+        let target_speed = old_speeds
+            .iter()
+            .map(|(_, speed)| self.curve.controlled_speed(temp.as_celsius(), *speed))
+            .max()
+            .unwrap_or_else(|| self.curve.speed_for_temperature(temp.as_celsius()));
         if self.dry_run {
             log::info!(
                 "DRY RUN: Would set fan speed to {} at {}",
@@ -36,9 +47,6 @@ impl FanService {
             return Ok(target_speed);
         }
 
-        let old_speeds: Vec<_> = (0..fan_count)
-            .map(|fan_index| device.fan_speed(fan_index).map(|speed| (fan_index, speed)))
-            .collect::<Result<_, _>>()?;
         let mut applied = Vec::new();
         for fan_idx in 0..fan_count {
             if let Err(error) = device.set_fan_speed(fan_idx, target_speed) {
@@ -150,6 +158,24 @@ mod tests {
         let curve = FanCurve::default();
         let service = FanService::new(curve, true);
         assert!(service.is_dry_run());
+    }
+
+    #[test]
+    fn dry_run_predicts_the_same_hysteresis_target_as_apply() {
+        let curve = FanCurve::default().with_hysteresis(3);
+        let mut device = MockDevice::new(0);
+        device.set_temperature(crate::domain::Temperature::new(74));
+        device.set_fan_speed(0, FanSpeed::new(80).unwrap()).unwrap();
+        for dry_run in [true, false] {
+            let target = FanService::new(curve.clone(), dry_run)
+                .apply_curve(&mut device)
+                .unwrap();
+            assert_eq!(target.as_percentage(), 80);
+            assert_eq!(
+                device.fan_speed(1).unwrap().as_percentage(),
+                if dry_run { 50 } else { 80 }
+            );
+        }
     }
 
     #[test]

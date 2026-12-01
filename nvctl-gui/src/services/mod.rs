@@ -11,6 +11,6 @@ mod tray;
 #[allow(unused_imports)]
 pub use config::{CurveControlConfig, GpuFanConfig, GuiConfig, Preferences};
 pub use curve_daemon::CurveDaemon;
-pub use gpu_monitor::GpuMonitor;
+pub use gpu_monitor::{Discovery, GpuMonitor};
 pub use profiles::{GpuSettings, Profile, ProfileService};
 pub use tray::{start_tray, TrayHandle};
