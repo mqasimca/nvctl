@@ -48,6 +48,9 @@ pub struct Cli {
 /// Available subcommands
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Check CUDA build and per-GPU compatibility without starting a workload
+    CudaStatus,
+
     /// List all detected GPUs
     List,
 

@@ -282,7 +282,7 @@ fn view_gpu_list(state: &AppState) -> Element<'_, Message> {
                     colors::TEXT_PRIMARY
                 };
 
-                row![
+                let device = row![
                     text(indicator)
                         .size(font_size::BASE)
                         .color(colors::ACCENT_CYAN),
@@ -295,7 +295,18 @@ fn view_gpu_list(state: &AppState) -> Element<'_, Message> {
                         .color(colors::temp_color(gpu.temperature.as_celsius())),
                 ]
                 .spacing(spacing::SM)
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center);
+                column![
+                    device,
+                    text(&gpu.cuda.detail)
+                        .size(font_size::SM)
+                        .color(if gpu.cuda.available {
+                            colors::ACCENT_GREEN
+                        } else {
+                            colors::TEXT_SECONDARY
+                        })
+                ]
+                .spacing(spacing::XS)
                 .into()
             })
             .collect()

@@ -79,6 +79,7 @@ impl GpuMonitor {
                 }
 
                 let mut state = GpuState::new(info);
+                state.cuda = nvctl::commands::cuda_status::Compatibility::detect(&state.info.uuid);
                 state.thresholds = device
                     .thermal_thresholds()
                     .map_err(|error| error.to_string())?;

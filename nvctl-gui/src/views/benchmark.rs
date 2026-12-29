@@ -189,13 +189,30 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 text("Runs on this GPU only for 10 seconds after warmup. Stops at 85 °C.")
                     .color(colors::TEXT_SECONDARY),
             );
+        body = body.push(
+            text(&gpu.cuda.detail)
+                .size(font_size::SM)
+                .color(if gpu.cuda.available {
+                    colors::ACCENT_GREEN
+                } else {
+                    colors::ACCENT_ORANGE
+                }),
+        );
         if state.optimization.busy() {
             body = body.push(text("A test is running in Optimization."));
         } else if bench.active.is_none() {
             body = body.push(
                 row![
-                    button("Run compute").on_press(Message::BenchmarkStart(WorkloadKind::Compute)),
-                    button("Run memory").on_press(Message::BenchmarkStart(WorkloadKind::Memory))
+                    button("Run compute").on_press_maybe(
+                        gpu.cuda
+                            .available
+                            .then_some(Message::BenchmarkStart(WorkloadKind::Compute))
+                    ),
+                    button("Run memory").on_press_maybe(
+                        gpu.cuda
+                            .available
+                            .then_some(Message::BenchmarkStart(WorkloadKind::Memory))
+                    )
                 ]
                 .spacing(spacing::MD),
             );

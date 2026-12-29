@@ -1,6 +1,7 @@
 # Build artifacts
 /target/
 /bin/
+/dist/
 /completions/
 /.cache/
 

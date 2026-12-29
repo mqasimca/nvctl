@@ -101,9 +101,31 @@ impl Workload {
     }
 }
 
-fn open_stream(uuid: &str) -> Result<Arc<Stream>> {
-    let mut selected = None;
-    for ordinal in 0..Device::device_count()? {
+/// Query the driver and GPU without retaining a CUDA context or allocating VRAM.
+pub fn compatibility(uuid: &str) -> Result<String> {
+    let (_, description) = resolve(uuid)?;
+    Ok(description)
+}
+
+fn check_capability(major: i32, minor: i32) -> Result<()> {
+    if major < 7 {
+        return Err(format!("Compute capability {major}.{minor} is below the required 7.0").into());
+    }
+    Ok(())
+}
+
+fn resolve(uuid: &str) -> Result<(Device, String)> {
+    if let Some(error) = cuda_bindings::cuda_driver_load_error() {
+        return Err(format!("Check the NVIDIA driver and libcuda.so.1. {error}").into());
+    }
+    let count = Device::device_count().map_err(|e| {
+        if e.0 == cuda_bindings::cudaError_enum_CUDA_ERROR_NO_DEVICE {
+            "No CUDA devices visible. Check CUDA_VISIBLE_DEVICES and device permissions, then restart nvctl.".to_string()
+        } else {
+            format!("CUDA initialization failed ({e}). Check NVIDIA driver access.")
+        }
+    })?;
+    for ordinal in 0..count {
         let device = Device::new(ordinal as usize)?;
         let mut id = cuda_bindings::CUuuid { bytes: [0; 16] };
         // SAFETY: id is writable and the device handle came from CUDA.
@@ -120,11 +142,45 @@ fn open_stream(uuid: &str) -> Result<Arc<Stream>> {
             .strip_prefix("GPU-")
             .is_some_and(|s| s.replace('-', "").eq_ignore_ascii_case(&hex))
         {
-            selected = Some(device);
-            break;
+            let attribute = |key| -> Result<i32> {
+                let mut value = 0;
+                // SAFETY: device is live and value is a writable C integer.
+                let status = unsafe {
+                    cuda_bindings::cuDeviceGetAttribute(&mut value, key, device.cu_device())
+                };
+                if status != 0 {
+                    return Err(format!("CUDA capability query failed ({status})").into());
+                }
+                Ok(value)
+            };
+            let major = attribute(
+                cuda_bindings::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+            )?;
+            let minor = attribute(
+                cuda_bindings::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+            )?;
+            check_capability(major, minor)?;
+            let mut version = 0;
+            // SAFETY: version is writable for the duration of the call.
+            let status = unsafe { cuda_bindings::cuDriverGetVersion(&mut version) };
+            if status != 0 {
+                return Err(format!("CUDA driver version query failed ({status})").into());
+            }
+            return Ok((
+                device,
+                format!(
+                    "CUDA driver API {}.{} • Compute capability {major}.{minor}",
+                    version / 1000,
+                    (version % 1000) / 10
+                ),
+            ));
         }
     }
-    let device = selected.ok_or_else(|| format!("{uuid} is not visible to CUDA"))?;
+    Err(format!("{uuid} is not visible to CUDA. Check CUDA_VISIBLE_DEVICES.").into())
+}
+
+fn open_stream(uuid: &str) -> Result<Arc<Stream>> {
+    let (device, _) = resolve(uuid)?;
     let ctx = device.primary_context()?;
     let stream = ctx.new_stream()?;
     Ok(stream)
@@ -213,6 +269,14 @@ impl MemoryTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capability_matches_bundled_ptx() {
+        assert!(include_str!("../kernels.ptx").contains(".target sm_70"));
+        assert!(check_capability(6, 1).is_err());
+        assert!(check_capability(7, 0).is_ok());
+        assert!(check_capability(12, 0).is_ok());
+    }
+
     #[test]
     fn patterns_invert_and_distinguish_chunks() {
         for p in [0, 2, 4] {

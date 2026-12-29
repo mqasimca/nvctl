@@ -70,6 +70,7 @@ fn run(cli: &Cli, config: &Config) -> Result<(), AppError> {
     let selector = GpuSelector::from_config(&config.gpu)?;
 
     match &cli.command {
+        Commands::CudaStatus => nvctl::commands::cuda_status::run(cli.format, &selector),
         #[cfg(feature = "cuda")]
         Commands::Benchmark(args) | Commands::Stress(args) => nvctl::commands::benchmark::run(
             args.duration,

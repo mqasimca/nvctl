@@ -5,6 +5,7 @@
 pub mod alerts;
 pub mod auto;
 pub mod control;
+pub mod cuda_status;
 pub mod events;
 pub mod fan;
 pub mod health;

@@ -39,6 +39,37 @@ A fast, safe NVIDIA GPU control tool written in Rust. Manage fan speeds, power l
 
 ## Installation
 
+### Linux x86-64 downloads
+
+Starting with v1.2.1, [GitHub Releases](https://github.com/mqasimca/nvctl/releases/latest)
+offers two editions. Both include the CLI and GUI.
+
+| Edition | Archive | SHA-256 file |
+| --- | --- | --- |
+| Standard • NVML monitoring and controls | `nvctl-linux-x86_64.tar.gz` | `checksums.txt` |
+| CUDA • Standard features plus benchmarks, power sweeps and VRAM diagnostics | `nvctl-cuda-linux-x86_64.tar.gz` | `checksums-cuda.txt` |
+
+The CUDA edition loads the NVIDIA driver at runtime. No local toolkit or
+Rust compiler is needed. Workloads require a driver exposing CUDA API 13
+or newer and a visible GPU with compute capability 7.0 or newer.
+
+Run these commands from an empty directory. Use `suffix=""` for Standard.
+
+```bash
+suffix="-cuda"
+base=https://github.com/mqasimca/nvctl/releases/latest/download
+curl -fLO "$base/nvctl${suffix}-linux-x86_64.tar.gz"
+curl -fLO "$base/checksums${suffix}.txt"
+sha256sum -c "checksums${suffix}.txt" && tar -xzf "nvctl${suffix}-linux-x86_64.tar.gz"
+./nvctl cuda-status
+./nvctl-gui
+```
+
+Both archives use the same executable names. To install the chosen edition
+system-wide, run `sudo install -m 755 nvctl nvctl-gui /usr/local/bin/`.
+Separate executable downloads use `nvctl-cuda` and `nvctl-gui-cuda` for
+the CUDA edition. Make them executable before running them directly.
+
 ### From Source
 
 ```bash
@@ -65,7 +96,7 @@ sudo cp target/release/nvctl-gui /usr/local/bin/
 Version 1.2.0 adds CUDA benchmarks, VRAM diagnostics, fan calibration and
 workload-specific power profiles. The GUI also saves benchmark history.
 
-The default CLI and GUI build without CUDA. To enable benchmarks, install
+The default CLI and GUI build without CUDA. To compile the CUDA edition, install
 CUDA 13.x development headers (including cuRAND), libclang and a compatible
 driver. Set `CUDA_HOME` to the toolkit root if detection fails. The host uses
 [NVIDIA CUDA Rust](https://github.com/NVIDIA/cuda-rust). The bundled kernels
@@ -656,10 +687,12 @@ For non-root mutation access, use an administrator-defined, least-privilege devi
 
 ### CUDA command or Benchmark tab missing
 
-Check which binary you launched. Run `./target/release/nvctl --help` and
-look for `benchmark`. Build each application with
-[`--features cuda`](#optional-cuda-benchmarks-and-tuning) and launch it
-directly from `target/release/`. See the
+Run `nvctl cuda-status` or open **Settings → Detected GPUs**. The standard
+edition omits the workload commands and tabs. Download the
+[CUDA edition](#linux-x86-64-downloads) or build both applications with
+[`--features cuda`](#optional-cuda-benchmarks-and-tuning). The CUDA edition
+disables new workloads on incompatible GPUs while keeping NVML controls
+and saved results available. See the
 [CUDA troubleshooting guide](nvctl-cuda/README.md#stopping-and-troubleshooting)
 for device visibility, energy counters and restoration checks.
 
@@ -712,8 +745,8 @@ lsmod | grep nvidia
 
 ## Building
 
-The default binaries, release workflow and `make check` work without a CUDA
-toolkit. Standard tests include the mock GPU backend. CUDA checks run in a
+The standard binaries and `make check` work without a CUDA toolkit.
+Release automation builds the CUDA edition in a separate container. Standard tests include the mock GPU backend. CUDA checks run in a
 separate CI job with NVIDIA development headers and libclang.
 
 | Command | Checks |

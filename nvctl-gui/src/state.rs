@@ -290,6 +290,7 @@ impl AppState {
                     // Polls refresh telemetry, while discovery also refreshes device capabilities.
                     old.power_constraints = gpu.power_constraints;
                     old.thresholds = gpu.thresholds;
+                    old.cuda.clone_from(&gpu.cuda);
                     std::mem::swap(&mut gpu.info, &mut old.info);
                     old.info.index = old.index;
                     old.info.fan_count = old.fan_speeds.len() as u32;
@@ -470,6 +471,7 @@ pub struct MultiGpuSummary {
 /// State for a single GPU
 #[derive(Debug, Clone)]
 pub struct GpuState {
+    pub cuda: nvctl::commands::cuda_status::Compatibility,
     /// GPU index
     pub index: u32,
 
@@ -552,6 +554,7 @@ impl GpuState {
     /// Create a new GPU state from info
     pub fn new(info: GpuInfo) -> Self {
         Self {
+            cuda: Default::default(),
             index: info.index,
             info,
             temperature: Temperature::new(0),

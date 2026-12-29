@@ -710,6 +710,11 @@ impl NvctlGui {
                 let Some(gpu) = self.state.current_gpu() else {
                     return Task::none();
                 };
+                if !gpu.cuda.available {
+                    self.state
+                        .set_notification(Notification::warning(gpu.cuda.detail.clone()));
+                    return Task::none();
+                }
                 let uuid = gpu.info.uuid.clone();
                 self.state.benchmarks.start(uuid, kind)
             }
@@ -2698,6 +2703,33 @@ mod tests {
             assert!(!app.state.gpus[0].poll_failed);
             assert!(app.pending_polls.is_empty());
         });
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn unavailable_cuda_blocks_only_workloads_on_the_selected_gpu() {
+        use crate::views::optimization::{Action, Operation};
+        use nvctl::{cli::args::WorkloadKind, domain::GpuInfo};
+        let mut app = NvctlGui::default();
+        for (i, id) in ["blocked", "available"].into_iter().enumerate() {
+            let mut gpu = crate::state::GpuState::new(GpuInfo::new(i as u32, id.into(), id.into()));
+            gpu.cuda.available = i == 1;
+            gpu.cuda.detail = id.into();
+            app.state.gpus.push(gpu);
+        }
+        let _ = app.update(Message::BenchmarkStart(WorkloadKind::Compute));
+        assert!(!app.state.benchmarks.busy());
+        let _ = app.update(Message::Optimization(Action::Test(25)));
+        assert!(app.state.pending_confirmation.is_none());
+        let _ = app.update(Message::Optimization(Action::Confirmed(Operation::Memory(
+            "blocked".into(),
+            25,
+        ))));
+        assert!(!app.state.optimization.busy());
+        assert_eq!(app.state.notification.as_ref().unwrap().message, "blocked");
+        app.state.select_gpu(1);
+        let _ = app.update(Message::Optimization(Action::Test(25)));
+        assert!(app.state.pending_confirmation.is_some());
     }
 
     #[cfg(feature = "cuda")]

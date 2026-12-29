@@ -2,14 +2,30 @@
 
 Use `benchmark` to measure one workload at the current power limit. Use
 `optimize` to compare several limits under the same load. Start with the
-[CUDA build instructions](../README.md#optional-cuda-benchmarks-and-tuning).
-Run the commands below from the repository root in the same Bash shell.
-The JSON examples use `jq`.
+[prebuilt CUDA edition](../README.md#linux-x86-64-downloads) or
+[build from source](../README.md#optional-cuda-benchmarks-and-tuning).
+Run the commands below from the extracted archive or repository root in
+the same Bash shell. The JSON examples use `jq`.
+
+## Check compatibility
+
+`nvctl cuda-status` reports compatibility per selected NVML GPU. Use
+`nvctl cuda-status --gpu 0 --format json` for automation. Check the
+`available` boolean in each array entry. A successful status query can
+report unavailable devices. The probe checks driver loading, UUID visibility
+and compute capability without starting a workload. It does not test free
+VRAM, kernel compilation, energy counters or permission to modify hardware.
+
+In the GUI, **Settings → Detected GPUs** shows the result for each device.
+Benchmark and Optimization disable workload buttons on unavailable devices.
+If CUDA cannot see a GPU that NVML lists, check driver access and
+`CUDA_VISIBLE_DEVICES`, then restart the application.
 
 ## Choose a workload
 
 ```bash
-nv=./target/release/nvctl
+nv=./nvctl  # From a source build use ./target/release/nvctl
+"$nv" cuda-status
 "$nv" list
 "$nv" benchmark --gpu 0 --type compute --duration 10
 "$nv" benchmark --gpu 0 --type memory --duration 10
@@ -32,7 +48,7 @@ when complete. Both default to 10 seconds of compute. Timings include kernel
 launches, synchronization and sampling. Each trial starts with a separate
 one-second warmup. Memtest timing also includes host transfers and verification.
 
-For an interactive comparison, start `./target/release/nvctl-gui`, select a GPU
+For an interactive comparison, start `./nvctl-gui` from the archive, select a GPU
 and open **Benchmark**. Run compute or memory, adjust the limit in **Power**
 after the trial, then repeat the same test. Each run lasts 10 seconds after
 warmup and targets only the selected GPU, even in linked mode. Check linked
@@ -332,7 +348,7 @@ using the measurements to edit a curve.
   restoration on completion, cancellation and errors. After a crash, forced
   kill or driver failure, check `power status` and `fan status` against the
   starting state. Fan speeds can take time to settle after returning to Auto.
-- If a CUDA command is missing, check `./target/release/nvctl --help`.
+- If a CUDA command is missing, check `"$nv" cuda-status`.
   The installed binary can differ from the local build. Default Makefile
   builds omit the CUDA feature.
 - If CUDA cannot find a GPU listed by nvctl, check `CUDA_VISIBLE_DEVICES`

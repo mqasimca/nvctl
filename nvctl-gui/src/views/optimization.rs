@@ -343,6 +343,17 @@ pub fn update(state: &mut AppState, action: Action, profiles: &mut ProfileServic
     let Some(gpu) = state.current_gpu() else {
         return false;
     };
+    if !gpu.cuda.available
+        && matches!(
+            action,
+            Action::Preview(_)
+                | Action::Test(_)
+                | Action::Confirmed(Operation::Sweep(..) | Operation::Memory(..))
+        )
+    {
+        state.set_notification(Notification::warning(gpu.cuda.detail.clone()));
+        return false;
+    }
     let uuid = gpu.info.uuid.clone();
     let current = gpu.power_limit.as_milliwatts();
     let name = gpu.info.name.clone();
@@ -716,6 +727,15 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 .color(colors::TEXT_SECONDARY),
             );
         }
+        body = body.push(
+            text(&gpu.cuda.detail)
+                .size(font_size::SM)
+                .color(if gpu.cuda.available {
+                    colors::ACCENT_GREEN
+                } else {
+                    colors::ACCENT_ORANGE
+                }),
+        );
         if let Some(err) = &opt.error {
             body = body.push(text(err).color(colors::ACCENT_ORANGE));
         }
@@ -728,11 +748,18 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 "Wait for the active benchmark or stop it in Benchmark.",
             ));
         } else {
-            let compute =
-                button("Optimize compute").on_press(msg(Action::Preview(WorkloadKind::Compute)));
+            let compute = button("Optimize compute").on_press_maybe(
+                gpu.cuda
+                    .available
+                    .then_some(msg(Action::Preview(WorkloadKind::Compute))),
+            );
             let memory = button("Optimize memory")
                 .style(super::power_control::secondary_button_style)
-                .on_press(msg(Action::Preview(WorkloadKind::Memory)));
+                .on_press_maybe(
+                    gpu.cuda
+                        .available
+                        .then_some(msg(Action::Preview(WorkloadKind::Memory))),
+                );
             body = body.push(row![compute,memory].spacing(spacing::SM))
                 .push(text("Review up to five power limits before starting. Each trial lasts 10 seconds after warmup.").size(font_size::SM));
             body = body.push(
@@ -803,10 +830,11 @@ pub fn view(state: &AppState) -> Element<'_, Message> {
                 )
                 .push(
                     row![
-                        button("Test 25% of free VRAM").on_press(msg(Action::Test(25))),
+                        button("Test 25% of free VRAM")
+                            .on_press_maybe(gpu.cuda.available.then_some(msg(Action::Test(25)))),
                         button("Test 75%")
                             .style(super::power_control::secondary_button_style)
-                            .on_press(msg(Action::Test(75)))
+                            .on_press_maybe(gpu.cuda.available.then_some(msg(Action::Test(75))))
                     ]
                     .spacing(spacing::SM),
                 );
