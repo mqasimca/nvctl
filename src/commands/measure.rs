@@ -28,7 +28,7 @@ const REASONS: [(&str, u32); 5] = [
 ];
 
 #[derive(Default)]
-struct Counters {
+pub(super) struct Counters {
     energy_mj: Option<u64>,
     throttle_ns: [Option<u64>; REASONS.len()],
 }
@@ -44,7 +44,7 @@ fn optional<T>(
 }
 
 impl Counters {
-    fn read(device: &Device<'_>) -> Result<Self> {
+    pub(super) fn read(device: &Device<'_>) -> Result<Self> {
         let mut counters = Self {
             energy_mj: optional(device.total_energy_consumption())?,
             ..Self::default()
@@ -69,17 +69,18 @@ impl Counters {
     }
 }
 
-#[derive(Serialize)]
-struct Measurement {
-    gpu_uuid: String,
-    elapsed_seconds: f64,
-    whole_gpu_energy_wh: Option<f64>,
-    average_power_watts: Option<f64>,
-    throttle_seconds: BTreeMap<&'static str, Option<f64>>,
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "cuda", derive(serde::Deserialize))]
+pub(super) struct Measurement {
+    pub(super) gpu_uuid: String,
+    pub(super) elapsed_seconds: f64,
+    pub(super) whole_gpu_energy_wh: Option<f64>,
+    pub(super) average_power_watts: Option<f64>,
+    pub(super) throttle_seconds: BTreeMap<String, Option<f64>>,
 }
 
 impl Measurement {
-    fn between(uuid: String, start: Counters, end: Counters, elapsed: Duration) -> Self {
+    pub(super) fn between(uuid: String, start: Counters, end: Counters, elapsed: Duration) -> Self {
         // The energy counter spans a driver lifetime. After a detected reset,
         // even a throttle counter above its previous value has no valid baseline.
         let start = match (start.energy_mj, end.energy_mj) {
@@ -101,7 +102,7 @@ impl Measurement {
                 .enumerate()
                 .map(|(i, (name, _))| {
                     (
-                        *name,
+                        (*name).to_owned(),
                         delta(start.throttle_ns[i], end.throttle_ns[i]).map(|ns| ns as f64 / 1e9),
                     )
                 })
@@ -216,7 +217,7 @@ mod tests {
                 .iter()
                 .zip([Some(9.0), Some(8.0), None, None, Some(0.0)])
         {
-            assert_eq!(row.throttle_seconds[reason], expected);
+            assert_eq!(row.throttle_seconds[*reason], expected);
         }
         for format in [
             OutputFormat::Table,

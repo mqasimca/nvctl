@@ -1,6 +1,7 @@
 # nvctl Makefile
 # Build and development automation
 
+.PHONY: check-cuda check-ptx
 .PHONY: all build release debug build-docker docker-image install clean check test lint fmt doc help
 .PHONY: ci ci-quick ci-full run completions install-completions
 
@@ -70,13 +71,27 @@ clean:
 check: fmt-check lint test
 	@echo "All checks passed!"
 
+## Verify CUDA builds with toolkit headers and libclang
+check-cuda:
+	$(CARGO) clippy --workspace --all-targets --all-features --locked -- -D warnings
+	$(CARGO) test --workspace --all-features --locked
+	$(CARGO) doc --workspace --all-features --no-deps --locked
+
+## Recompile the CUDA kernels without modifying the checked-in PTX
+NVPTX_TOOLCHAIN := nightly-2026-12-29
+check-ptx:
+	@set -eu; cd nvctl-cuda; output=$$(mktemp); trap 'rm -f "$$output"' EXIT; \
+		rustc +$(NVPTX_TOOLCHAIN) --crate-type lib --target nvptx64-nvidia-cuda \
+			-C opt-level=3 --emit asm="$$output" kernels.rs; \
+		cmp kernels.ptx "$$output" || { echo "Regenerate kernels.ptx as described in nvctl-cuda/README.md"; exit 1; }
+
 ## Run tests
 test:
-	$(CARGO) test --workspace --all-features --locked
+	$(CARGO) test --workspace --features mock --locked
 
 ## Run clippy linter
 lint:
-	$(CARGO) clippy --workspace --all-targets --all-features --locked -- -D warnings
+	$(CARGO) clippy --workspace --all-targets --features mock --locked -- -D warnings
 
 ## Check code formatting
 fmt-check:
@@ -88,11 +103,11 @@ fmt:
 
 ## Generate documentation
 doc:
-	$(CARGO) doc --workspace --all-features --no-deps --locked --open
+	$(CARGO) doc --workspace --features mock --no-deps --locked --open
 
 ## Check documentation builds
 doc-check:
-	$(CARGO) doc --workspace --all-features --no-deps --locked
+	$(CARGO) doc --workspace --features mock --no-deps --locked
 
 # =============================================================================
 # CI Targets
@@ -231,7 +246,9 @@ help:
 	@echo "  clean        Remove build artifacts"
 	@echo ""
 	@echo "Quality:"
-	@echo "  check       Run all checks (fmt, lint, test)"
+	@echo "  check       Run standard checks (fmt, lint, test)"
+	@echo "  check-cuda  Check all features with CUDA headers and libclang"
+	@echo "  check-ptx   Compare bundled PTX with the pinned nightly build"
 	@echo "  test        Run tests"
 	@echo "  lint        Run clippy linter"
 	@echo "  fmt         Format code"

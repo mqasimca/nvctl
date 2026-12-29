@@ -1,10 +1,10 @@
 [workspace]
-members = [".", "nvctl-gui"]
+members = [".", "nvctl-gui", "nvctl-cuda"]
 resolver = "2"
 
 [package]
 name = "nvctl"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 authors = ["nvctl contributors"]
 description = "NVML-based GPU control tool for fan curves, power limits, and thermal management"
@@ -15,6 +15,7 @@ keywords = ["nvidia", "gpu", "nvml", "fan-control", "power-management"]
 categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
+nvctl-cuda = { version = "0.1.0", path = "nvctl-cuda", optional = true, features = ["driver"] }
 nvml-wrapper = "0.11"
 nvml-wrapper-sys = "0.9"
 clap = { version = "4", features = ["derive", "env"] }
@@ -33,6 +34,7 @@ fs2 = "0.4"
 
 [features]
 default = []
+cuda = ["dep:nvctl-cuda"]
 mock = []  # Enables mock GPU implementations for testing
 
 [dev-dependencies]

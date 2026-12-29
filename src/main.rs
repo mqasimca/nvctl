@@ -70,6 +70,47 @@ fn run(cli: &Cli, config: &Config) -> Result<(), AppError> {
     let selector = GpuSelector::from_config(&config.gpu)?;
 
     match &cli.command {
+        #[cfg(feature = "cuda")]
+        Commands::Benchmark(args) | Commands::Stress(args) => nvctl::commands::benchmark::run(
+            args.duration,
+            Some(args.workload),
+            None,
+            cli.format,
+            &selector,
+            config.general.dry_run,
+        ),
+        #[cfg(feature = "cuda")]
+        Commands::Memtest {
+            duration,
+            percent_free: Some(percent),
+        } => nvctl::commands::diagnostics::run(
+            &selector,
+            *percent,
+            *duration,
+            cli.format,
+            config.general.dry_run,
+        ),
+        #[cfg(feature = "cuda")]
+        Commands::Memtest {
+            duration,
+            percent_free: None,
+        } => nvctl::commands::benchmark::run(
+            *duration,
+            None,
+            None,
+            cli.format,
+            &selector,
+            config.general.dry_run,
+        ),
+        #[cfg(feature = "cuda")]
+        Commands::Optimize { bench, target } => nvctl::commands::benchmark::run(
+            bench.duration,
+            Some(bench.workload),
+            Some(*target),
+            cli.format,
+            &selector,
+            config.general.dry_run,
+        ),
         Commands::List => run_list(cli.format),
 
         Commands::Watch { interval, count } => {

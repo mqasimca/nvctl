@@ -13,7 +13,27 @@ use nvctl::domain::{
 use nvctl::error::NvmlError;
 use nvctl::nvml::traits::{GpuDevice, GpuManager};
 use nvctl::nvml::wrapper::NvmlManager;
+use nvctl::services::GpuMutationGuard;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Instant;
+
+// The interactive controls and curve worker are one GUI owner. CUDA jobs
+// acquire their own exclusive guard, including when launched from this GUI.
+pub(super) fn claim_gpu(uuid: &str) -> Result<Arc<GpuMutationGuard>, String> {
+    static CLAIMS: LazyLock<Mutex<HashMap<String, Weak<GpuMutationGuard>>>> =
+        LazyLock::new(Default::default);
+    let mut claims = CLAIMS.lock().map_err(|_| "GPU ownership lock poisoned")?;
+    if let Some(owner) = claims.get(uuid).and_then(Weak::upgrade) {
+        return Ok(owner);
+    }
+    let guard = Arc::new(
+        GpuMutationGuard::acquire(&[uuid.to_owned()], "GUI controls")
+            .map_err(|error| error.to_string())?,
+    );
+    claims.insert(uuid.to_owned(), Arc::downgrade(&guard));
+    Ok(guard)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Discovery {
@@ -362,6 +382,7 @@ impl GpuMonitor {
             .device_by_index(gpu_index)
             .map_err(|e| format!("Failed to get GPU {}: {}", gpu_index, e))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_fan_policy(fan_index, policy)
             .map_err(|e| Self::format_nvml_error(e, "set fan policy"))
@@ -382,6 +403,7 @@ impl GpuMonitor {
             .device_by_uuid(gpu_uuid)
             .map_err(|error| format!("Failed to get GPU {gpu_uuid}: {error}"))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_fan_policy(fan_index, policy)
             .map_err(|error| Self::format_nvml_error(error, "set fan policy"))
@@ -410,6 +432,7 @@ impl GpuMonitor {
             .device_by_index(gpu_index)
             .map_err(|e| format!("Failed to get GPU {}: {}", gpu_index, e))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_fan_speed(fan_index, speed)
             .map_err(|e| Self::format_nvml_error(e, "set fan speed"))
@@ -430,6 +453,7 @@ impl GpuMonitor {
             .device_by_uuid(gpu_uuid)
             .map_err(|error| format!("Failed to get GPU {gpu_uuid}: {error}"))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_fan_speed(fan_index, speed)
             .map_err(|error| Self::format_nvml_error(error, "set fan speed"))
@@ -450,6 +474,7 @@ impl GpuMonitor {
             .device_by_index(gpu_index)
             .map_err(|e| format!("Failed to get GPU {}: {}", gpu_index, e))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_power_limit(limit)
             .map_err(|e| Self::format_nvml_error(e, "set power limit"))
@@ -465,6 +490,7 @@ impl GpuMonitor {
             .device_by_uuid(gpu_uuid)
             .map_err(|error| format!("Failed to get GPU {gpu_uuid}: {error}"))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_power_limit(limit)
             .map_err(|error| Self::format_nvml_error(error, "set power limit"))
@@ -515,6 +541,7 @@ impl GpuMonitor {
             .device_by_index(gpu_index)
             .map_err(|e| format!("Failed to get GPU {}: {}", gpu_index, e))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_acoustic_limit(limit)
             .map_err(|e| Self::format_nvml_error(e, "set acoustic temperature limit"))
@@ -534,6 +561,7 @@ impl GpuMonitor {
             .device_by_uuid(gpu_uuid)
             .map_err(|error| format!("Failed to get GPU {gpu_uuid}: {error}"))?;
 
+        let _guard = claim_gpu(&device.uuid().map_err(|e| e.to_string())?)?;
         device
             .set_acoustic_limit(limit)
             .map_err(|error| Self::format_nvml_error(error, "set acoustic temperature limit"))

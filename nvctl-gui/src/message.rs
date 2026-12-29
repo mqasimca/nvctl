@@ -13,6 +13,18 @@ use std::time::Instant;
 /// Top-level application messages
 #[derive(Debug, Clone)]
 pub enum Message {
+    #[cfg(feature = "cuda")]
+    Optimization(crate::views::optimization::Action),
+    #[cfg(feature = "cuda")]
+    OptimizationPoll,
+    #[cfg(feature = "cuda")]
+    ShutdownRequested,
+    #[cfg(feature = "cuda")]
+    BenchmarkStart(nvctl::cli::args::WorkloadKind),
+    #[cfg(feature = "cuda")]
+    BenchmarkStop,
+    #[cfg(feature = "cuda")]
+    BenchmarkDone(Result<std::sync::Arc<nvctl::commands::benchmark::Report>, String>),
     // === Navigation ===
     /// Switch to a different view
     ViewChanged(View),
@@ -98,6 +110,10 @@ pub enum View {
     ThermalControl,
     /// Profile management
     Profiles,
+    #[cfg(feature = "cuda")]
+    Benchmark,
+    #[cfg(feature = "cuda")]
+    Optimization,
     /// Application settings
     Settings,
 }
@@ -111,6 +127,10 @@ impl View {
             View::PowerControl => "Power",
             View::ThermalControl => "Thermal",
             View::Profiles => "Profiles",
+            #[cfg(feature = "cuda")]
+            View::Benchmark => "Benchmark",
+            #[cfg(feature = "cuda")]
+            View::Optimization => "Optimization",
             View::Settings => "Settings",
         }
     }
@@ -123,6 +143,10 @@ impl View {
             View::PowerControl => "power",
             View::ThermalControl => "thermal",
             View::Profiles => "profiles",
+            #[cfg(feature = "cuda")]
+            View::Benchmark => "benchmark",
+            #[cfg(feature = "cuda")]
+            View::Optimization => "optimization",
             View::Settings => "settings",
         }
     }

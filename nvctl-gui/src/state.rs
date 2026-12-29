@@ -19,6 +19,10 @@ const MAX_HISTORY_LEN: usize = 300;
 /// Main application state
 #[derive(Debug)]
 pub struct AppState {
+    #[cfg(feature = "cuda")]
+    pub optimization: crate::views::optimization::Optimization,
+    #[cfg(feature = "cuda")]
+    pub benchmarks: crate::views::benchmark::Benchmarks,
     /// Current view
     pub current_view: View,
 
@@ -93,6 +97,8 @@ pub struct Confirmation {
 /// Actions that must be confirmed before they are performed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
+    #[cfg(feature = "cuda")]
+    Optimization(crate::views::optimization::Operation),
     PowerLimit,
     FanCurve,
     Profile(String),
@@ -109,6 +115,10 @@ struct GpuEditorState {
 impl Default for AppState {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "cuda")]
+            benchmarks: Default::default(),
+            #[cfg(feature = "cuda")]
+            optimization: Default::default(),
             current_view: View::Dashboard,
             sidebar_expanded: true,
             gpus: Vec::new(),

@@ -3,8 +3,10 @@
 //! Background service that monitors GPU temperature and adjusts fan speeds
 //! according to configured fan curves.
 
+use super::gpu_monitor::claim_gpu;
 use crate::services::GpuMonitor;
 use nvctl::domain::{FanCurve, FanPolicy};
+use nvctl::services::GpuMutationGuard;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -41,6 +43,8 @@ pub struct CurveDaemonState {
     last_speeds: HashMap<(String, u32), u8>,
     /// Fans whose policy is owned by this daemon and must be restored on release
     controlled_fans: HashSet<(String, u32)>,
+    // Keep the claim across sleeps and shutdown until the last fan is released.
+    claims: HashMap<String, Arc<GpuMutationGuard>>,
 }
 
 impl CurveDaemonState {
@@ -93,7 +97,8 @@ impl CurveDaemonState {
             .copied()
     }
 
-    fn mark_controlled(&mut self, gpu_uuid: &str, fan_index: u32) {
+    fn mark_controlled(&mut self, gpu_uuid: &str, fan_index: u32, claim: Arc<GpuMutationGuard>) {
+        self.claims.insert(gpu_uuid.to_owned(), claim);
         self.controlled_fans
             .insert((gpu_uuid.to_string(), fan_index));
     }
@@ -102,6 +107,13 @@ impl CurveDaemonState {
         self.controlled_fans
             .remove(&(gpu_uuid.to_string(), fan_index));
         self.last_speeds.remove(&(gpu_uuid.to_string(), fan_index));
+        if !self
+            .controlled_fans
+            .iter()
+            .any(|(uuid, _)| uuid == gpu_uuid)
+        {
+            self.claims.remove(gpu_uuid);
+        }
     }
 
     fn is_controlled(&self, gpu_uuid: &str, fan_index: u32) -> bool {
@@ -228,6 +240,13 @@ impl CurveDaemon {
                     }
 
                     for config in configs {
+                        let claim = match claim_gpu(&config.gpu_uuid) {
+                            Ok(claim) => claim,
+                            Err(error) => {
+                                log::warn!("Cannot take fan control: {error}");
+                                continue;
+                            }
+                        };
                         // Read actual hardware state every cycle so external policy/speed changes
                         // are corrected even when the curve target itself did not change.
                         match monitor.poll_fan_control_by_uuid(&config.gpu_uuid, config.fan_index) {
@@ -256,7 +275,11 @@ impl CurveDaemon {
                                     }
                                 }
 
-                                state_guard.mark_controlled(&config.gpu_uuid, config.fan_index);
+                                state_guard.mark_controlled(
+                                    &config.gpu_uuid,
+                                    config.fan_index,
+                                    claim,
+                                );
                                 if policy_changed
                                     || current_speed.as_percentage() != target_pct
                                     || last != Some(target_pct)
@@ -548,9 +571,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calibration_excluded_until_last_fan_is_released() {
+        let mut state = CurveDaemonState::default();
+        let id = format!("GPU-test-{}", std::process::id());
+        let calibrate = || GpuMutationGuard::acquire(std::slice::from_ref(&id), "calibrate");
+        for index in 0..2 {
+            state.mark_controlled(&id, index, claim_gpu(&id).unwrap());
+        }
+        state.release_controlled(&id, 0);
+        assert!(calibrate().is_err());
+        state.release_controlled(&id, 1);
+        let guard = calibrate().unwrap();
+        assert!(claim_gpu(&id).is_err());
+        drop(guard);
+        assert!(claim_gpu(&id).is_ok());
+    }
+
+    #[test]
     fn successful_restore_releases_daemon_ownership() {
         let mut state = CurveDaemonState::default();
-        state.mark_controlled("GPU-TWO", 1);
+        state.mark_controlled("GPU-TWO", 1, claim_gpu("GPU-TWO").unwrap());
         state.set_last_speed("GPU-TWO", 1, 75);
 
         restore_auto_after_failure(&mut state, "GPU-TWO", 1, || Ok(())).unwrap();
@@ -562,7 +602,7 @@ mod tests {
     #[test]
     fn failed_restore_keeps_ownership_for_a_later_retry() {
         let mut state = CurveDaemonState::default();
-        state.mark_controlled("GPU-TWO", 1);
+        state.mark_controlled("GPU-TWO", 1, claim_gpu("GPU-TWO").unwrap());
 
         assert!(restore_auto_after_failure(&mut state, "GPU-TWO", 1, || {
             Err("policy write failed".to_string())

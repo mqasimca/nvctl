@@ -1,0 +1,14 @@
+[package]
+name = "nvctl-cuda"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "CUDA workloads for nvctl GPU diagnostics and tuning"
+repository = "https://github.com/mqasimca/nvctl"
+
+[dependencies]
+cuda-core = { version = "0.5.1", optional = true }
+cuda-bindings = { version = "0.5.1", optional = true }
+
+[features]
+driver = ["dep:cuda-core", "dep:cuda-bindings"]

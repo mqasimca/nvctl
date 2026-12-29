@@ -387,7 +387,7 @@ fn primary_button_style(_theme: &Theme, status: button::Status) -> button::Style
     }
 }
 
-fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+pub(super) fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered => colors::BG_OVERLAY,
         _ => colors::BG_ELEVATED,

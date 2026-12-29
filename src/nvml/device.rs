@@ -86,6 +86,23 @@ impl<'a> NvmlDevice<'a> {
             .map_err(|error| NvmlError::Unknown(format!("Failed to load NVML library: {error}")))
     }
 
+    /// Read the commanded setpoint independently of the spinning fan.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn fan_target(&self, index: u32) -> Result<u32, NvmlError> {
+        let read = self
+            .raw()?
+            .nvmlDeviceGetTargetFanSpeed
+            .as_ref()
+            .map_err(|e| NvmlError::NotSupported(e.to_string()))?;
+        let mut target = 0;
+        // SAFETY: the NVML handle and output pointer remain valid for the call.
+        let result = unsafe { read(self.device.handle(), index, &mut target) };
+        if result != nvml_wrapper_sys::bindings::nvmlReturn_enum_NVML_SUCCESS {
+            return Err(raw_nvml_error(result, "reading fan target"));
+        }
+        Ok(target)
+    }
+
     /// Convert NVML error to our error type
     pub(crate) fn convert_error(err: nvml_wrapper::error::NvmlError) -> NvmlError {
         use nvml_wrapper::error::NvmlError as NE;

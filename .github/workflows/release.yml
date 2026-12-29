@@ -78,7 +78,7 @@ jobs:
           strip target/release/nvctl-gui
 
       - name: Run tests
-        run: cargo test --workspace --all-features --release --locked
+        run: cargo test --workspace --features mock --release --locked
 
       - name: Create archive
         run: |

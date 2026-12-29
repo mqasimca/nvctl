@@ -20,6 +20,10 @@ pub fn run_fan(
     let manager = NvmlManager::new()?;
 
     match &args.command {
+        #[cfg(feature = "cuda")]
+        FanCommands::Calibrate { duration } => {
+            super::benchmark::calibrate(&manager, selector, *duration, format, dry_run)
+        }
         FanCommands::Status => run_fan_status(&manager, format, selector),
         FanCommands::Policy { policy } => {
             let target_uuids = select_gpu_uuids(&manager, selector)?;

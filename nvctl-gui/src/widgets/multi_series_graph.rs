@@ -61,6 +61,7 @@ impl<'a> DataSeries<'a> {
 
 /// Multi-series time graph widget for displaying multiple metrics
 pub struct MultiSeriesGraph<'a> {
+    cache: canvas::Cache,
     series: Vec<DataSeries<'a>>,
     title: &'a str,
     times: &'a VecDeque<Instant>,
@@ -70,6 +71,7 @@ impl<'a> MultiSeriesGraph<'a> {
     /// Create a new multi-series graph
     pub fn new(title: &'a str, times: &'a VecDeque<Instant>) -> Self {
         Self {
+            cache: canvas::Cache::new(),
             series: Vec::new(),
             title,
             times,
@@ -114,7 +116,26 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
+        vec![self.cache.draw(renderer, bounds.size(), |frame| {
+            self.paint(renderer, bounds, frame)
+        })]
+    }
+}
+impl MultiSeriesGraph<'_> {
+    fn paint(&self, renderer: &Renderer, bounds: Rectangle, frame: &mut Frame) {
+        // Iced 0.13's software renderer uses infinite bounds for cached canvas
+        // text. Center alignment can produce NaN damage rectangles on redraw.
+        let draw_label = |frame: &mut Frame, text: Text| {
+            if matches!(renderer, Renderer::Secondary(_)) {
+                text.draw_with(|path, color| {
+                    if path.raw().iter().next().is_some() {
+                        frame.fill(&path, color);
+                    }
+                });
+            } else {
+                frame.fill_text(text);
+            }
+        };
 
         // Define drawing area with margins
         let margin_left = 15.0;
@@ -128,18 +149,21 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
         // ═══════════════════════════════════════════════════════════════════════
         // TITLE
         // ═══════════════════════════════════════════════════════════════════════
-        frame.fill_text(Text {
-            content: self.title.to_string(),
-            position: Point::new(margin_left, 12.0),
-            color: colors::TEXT_PRIMARY,
-            size: 14.0.into(),
-            horizontal_alignment: Horizontal::Left,
-            vertical_alignment: Vertical::Center,
-            ..Text::default()
-        });
+        draw_label(
+            frame,
+            Text {
+                content: self.title.to_string(),
+                position: Point::new(margin_left, 12.0),
+                color: colors::TEXT_PRIMARY,
+                size: 14.0.into(),
+                horizontal_alignment: Horizontal::Left,
+                vertical_alignment: Vertical::Center,
+                ..Text::default()
+            },
+        );
 
         if graph_width <= 0.0 || graph_height <= 0.0 {
-            return vec![frame.into_geometry()];
+            return;
         }
 
         // ═══════════════════════════════════════════════════════════════════════
@@ -172,15 +196,18 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
             let label = format!("{}: {:.0}{}", series.name, current, series.unit);
             let label_x = item_x + dot_radius * 2.0 + 8.0;
 
-            frame.fill_text(Text {
-                content: label,
-                position: Point::new(label_x, legend_y),
-                color: series.color,
-                size: 12.0.into(),
-                horizontal_alignment: Horizontal::Left,
-                vertical_alignment: Vertical::Center,
-                ..Text::default()
-            });
+            draw_label(
+                frame,
+                Text {
+                    content: label,
+                    position: Point::new(label_x, legend_y),
+                    color: series.color,
+                    size: 12.0.into(),
+                    horizontal_alignment: Horizontal::Left,
+                    vertical_alignment: Vertical::Center,
+                    ..Text::default()
+                },
+            );
         }
 
         // ═══════════════════════════════════════════════════════════════════════
@@ -294,25 +321,31 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
         // ═══════════════════════════════════════════════════════════════════════
         // TIME AXIS LABELS
         // ═══════════════════════════════════════════════════════════════════════
-        frame.fill_text(Text {
-            content: format!("{:.1} s", self.span_seconds()),
-            position: Point::new(margin_left, bounds.height - 8.0),
-            color: colors::TEXT_MUTED,
-            size: 9.0.into(),
-            horizontal_alignment: Horizontal::Left,
-            vertical_alignment: Vertical::Center,
-            ..Text::default()
-        });
+        draw_label(
+            frame,
+            Text {
+                content: format!("{:.1} s", self.span_seconds()),
+                position: Point::new(margin_left, bounds.height - 8.0),
+                color: colors::TEXT_MUTED,
+                size: 9.0.into(),
+                horizontal_alignment: Horizontal::Left,
+                vertical_alignment: Vertical::Center,
+                ..Text::default()
+            },
+        );
 
-        frame.fill_text(Text {
-            content: "latest".to_string(),
-            position: Point::new(bounds.width - margin_right, bounds.height - 8.0),
-            color: colors::TEXT_MUTED,
-            size: 9.0.into(),
-            horizontal_alignment: Horizontal::Right,
-            vertical_alignment: Vertical::Center,
-            ..Text::default()
-        });
+        draw_label(
+            frame,
+            Text {
+                content: "latest".to_string(),
+                position: Point::new(bounds.width - margin_right, bounds.height - 8.0),
+                color: colors::TEXT_MUTED,
+                size: 9.0.into(),
+                horizontal_alignment: Horizontal::Right,
+                vertical_alignment: Vertical::Center,
+                ..Text::default()
+            },
+        );
 
         // ═══════════════════════════════════════════════════════════════════════
         // BORDER
@@ -327,8 +360,6 @@ impl canvas::Program<Message> for MultiSeriesGraph<'_> {
                 .with_width(1.0)
                 .with_color(colors::BG_OVERLAY),
         );
-
-        vec![frame.into_geometry()]
     }
 }
 

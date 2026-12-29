@@ -15,3 +15,9 @@ pub use power_control::view_power_control;
 pub use profiles::view_profiles;
 pub use settings::view_settings;
 pub use thermal::view_thermal_control;
+
+#[cfg(feature = "cuda")]
+pub mod benchmark;
+
+#[cfg(feature = "cuda")]
+pub mod optimization;

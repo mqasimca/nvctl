@@ -394,7 +394,7 @@ fn view_vram_bar(gpu: &GpuState) -> Element<'_, Message> {
 }
 
 /// Performance history graph showing multiple metrics
-fn view_temp_history(gpu: &GpuState) -> Element<'_, Message> {
+pub(super) fn view_temp_history(gpu: &GpuState) -> Element<'_, Message> {
     // Build multi-series graph with temperature, GPU utilization, and power
     let temp_series = DataSeries::new(
         gpu.temp_history.data(),

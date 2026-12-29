@@ -8,6 +8,7 @@ A fast, safe NVIDIA GPU control tool written in Rust. Manage fan speeds, power l
 ## Features
 
 ### CLI Tool
+- **[CUDA benchmarks and tuning](nvctl-cuda/README.md)** (optional) - Stress tests, VRAM checks, power sweeps and fan calibration
 - **Fan Control** - Manual speed control and automatic fan curves
 - **Power Management** - Set and monitor GPU power limits with constraint validation
 - **Thermal Monitoring** - Real-time temperature and threshold management
@@ -33,6 +34,7 @@ A fast, safe NVIDIA GPU control tool written in Rust. Manage fan speeds, power l
 - **Multi-GPU Dashboard** - Overview of all GPUs with link/unlink control
 - **Profile System** - Save and load configuration profiles
 - **Multi-Series Graphs** - Historical tracking of temperature, power, and performance
+- **Benchmark and Optimization** (optional CUDA build) - Compare saved benchmark runs, generate four workload-specific power profiles and test VRAM
 - **Per-Fan Control** - Individual fan speed control with cooler target info
 
 ## Installation
@@ -57,6 +59,34 @@ sudo cp target/release/nvctl-gui /usr/local/bin/
 - NVIDIA GPU with proprietary driver installed
 - NVIDIA driver version 520+ recommended
 - Linux with libnvidia-ml.so available (included with nvidia-utils)
+
+### Optional CUDA benchmarks and tuning
+
+Version 1.2.0 adds CUDA benchmarks, VRAM diagnostics, fan calibration and
+workload-specific power profiles. The GUI also saves benchmark history.
+
+The default CLI and GUI build without CUDA. To enable benchmarks, install
+CUDA 13.x development headers (including cuRAND), libclang and a compatible
+driver. Set `CUDA_HOME` to the toolkit root if detection fails. The host uses
+[NVIDIA CUDA Rust](https://github.com/NVIDIA/cuda-rust). The bundled kernels
+target SM 7.0 or newer.
+
+```bash
+cargo build --release --locked --features cuda
+cargo build --release --locked -p nvctl-gui --features cuda
+./target/release/nvctl benchmark --gpu 0 --duration 10
+./target/release/nvctl optimize --gpu 0 --target efficiency --dry-run
+./target/release/nvctl-gui
+```
+
+The benchmark can draw the GPU's full power limit. The optimizer preview
+lists candidate limits without starting a workload or changing settings.
+Use the binaries in `target/release/` to try the CUDA build. `make install`
+rebuilds the default CLI without CUDA.
+
+See the [CUDA guide](nvctl-cuda/README.md) for workloads, temporary hardware
+changes, [RTX 5080 results](nvctl-cuda/README.md#example-from-a-geforce-rtx-5080)
+and [profile import](nvctl-cuda/README.md#save-and-preview-a-recommendation).
 
 ## Quick Start
 
@@ -116,6 +146,8 @@ nvctl-gui
 - **Power Control** - Slider-based power limit adjustment with constraints display
 - **Thermal Control** - Acoustic temperature-limit monitoring and adjustment on supported GPUs
 - **Profiles** - Save/load/delete configuration profiles
+- **Benchmark** (CUDA builds) - Run a 10-second test on the selected GPU and compare results across runs
+- **[Optimization](nvctl-cuda/README.md#optimize-in-the-gui)** (CUDA builds) - Sweep power limits, view live charts, import a CLI report, save or apply measured presets, and check VRAM
 - **Settings** - System information, keyboard shortcuts, and detected GPU status
 
 ### GUI Make Commands
@@ -149,6 +181,24 @@ Precise power limit control with visual feedback.
 Acoustic temperature-limit monitoring and adjustment on supported GPUs.
 
 ![Thermal Control](screenshots/thermal.png)
+
+### Benchmark history
+
+The CUDA Benchmark view groups runs by time for the selected GPU. Green
+highlights the best measured throughput per watt for each workload.
+
+![Benchmark history after restarting nvctl](screenshots/benchmark.png)
+
+### Optimization
+
+The CUDA-enabled GUI compares measured power limits for the selected GPU.
+Each sweep recommends a Balanced setting and generates Quiet, Performance,
+Balanced and Efficiency profiles. Save all four without applying them, or
+select a measured row and save it under a custom name. The GUI keeps the
+latest 20 benchmarks and sweeps across sessions. This example shows a saved
+RTX 5080 compute sweep with Balanced selected.
+
+![Optimization view comparing five power limits and four presets](screenshots/optimization.png)
 
 ### Profile Management
 Save and load GPU configuration profiles.
@@ -204,6 +254,27 @@ nvctl measure --duration 60 --format json
 ```
 
 Each selected GPU gets one result with elapsed seconds, whole-GPU watt-hours, average watts, and seconds spent under each clock limit. All workloads on the GPU contribute. Throttle reasons can overlap. An unsupported counter or a counter that decreased during the interval appears as `N/A` in text and `null` in JSON. If the whole-GPU energy counter resets, all counter differences for that GPU are unavailable. Ctrl-C finishes the interval early and prints the measurement.
+
+### CUDA workloads
+
+These commands require a [CUDA-enabled build](#optional-cuda-benchmarks-and-tuning).
+Select one GPU. Each timed trial includes an additional second of warmup.
+
+| Command | Purpose |
+| --- | --- |
+| `nvctl benchmark --gpu 0 --type compute` | Measure FP32 throughput and whole-GPU efficiency |
+| `nvctl benchmark --gpu 0 --type memory` | Measure logical memory bandwidth |
+| `nvctl stress --gpu 0 --duration 60` | Sustain the same workload for a longer interval |
+| `nvctl memtest --gpu 0 --duration 30` | Check alternating patterns in one 128 MiB allocation |
+| `nvctl memtest --gpu 0 --percent-free 75 --dry-run` | Preview the [extended VRAM test](nvctl-cuda/README.md#extended-vram-diagnostics) |
+| `nvctl optimize --gpu 0 --target quiet --dry-run` | Preview a power sweep that aims to retain at least 90% of baseline throughput |
+| `nvctl optimize --gpu 0 --type compute --target balanced --format json` | Run a live sweep and export four measured profiles in `presets` |
+| `nvctl fan calibrate --gpu 0 --dry-run` | Preview fan speed targets for testing cooling under load |
+
+Without `--dry-run`, optimization and calibration temporarily change hardware
+settings and usually require administrator privileges. See the
+[CUDA guide](nvctl-cuda/README.md#compare-power-limits) for restoration,
+temperature cutoffs and JSON output.
 
 ### Monitor GPU faults
 
@@ -583,6 +654,15 @@ For non-root mutation access, use an administrator-defined, least-privilege devi
 
 ## Troubleshooting
 
+### CUDA command or Benchmark tab missing
+
+Check which binary you launched. Run `./target/release/nvctl --help` and
+look for `benchmark`. Build each application with
+[`--features cuda`](#optional-cuda-benchmarks-and-tuning) and launch it
+directly from `target/release/`. See the
+[CUDA troubleshooting guide](nvctl-cuda/README.md#stopping-and-troubleshooting)
+for device visibility, energy counters and restoration checks.
+
 ### "NVML library not found"
 
 Ensure NVIDIA drivers are installed:
@@ -632,7 +712,20 @@ lsmod | grep nvidia
 
 ## Building
 
-Uses a Makefile for all build and check operations:
+The default binaries, release workflow and `make check` work without a CUDA
+toolkit. Standard tests include the mock GPU backend. CUDA checks run in a
+separate CI job with NVIDIA development headers and libclang.
+
+| Command | Checks |
+| --- | --- |
+| `make check` | Formatting, Clippy and workspace tests |
+| `make check-cuda` | All-feature Clippy, tests and docs with [CUDA headers](#optional-cuda-benchmarks-and-tuning) |
+| `make check-ptx` | Rebuild and compare the bundled kernels with the [pinned Rust nightly](nvctl-cuda/README.md#kernel-development) |
+| `cargo package -p nvctl-cuda -p nvctl --locked` | Package and verify both crates together locally |
+
+For a crates.io release, publish `nvctl-cuda` first and wait for its version to
+appear in the index before publishing `nvctl`. Cargo resolves the versioned
+dependency even when the optional CUDA feature is disabled.
 
 ```bash
 # Build release binary (outputs to bin/)

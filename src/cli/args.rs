@@ -71,6 +71,34 @@ pub enum Commands {
         duration: std::num::NonZeroU32,
     },
 
+    #[cfg(feature = "cuda")]
+    /// Benchmark CUDA throughput and whole-GPU efficiency
+    Benchmark(BenchArgs),
+
+    #[cfg(feature = "cuda")]
+    /// Sustain a CUDA workload with a temperature cutoff
+    Stress(BenchArgs),
+
+    #[cfg(feature = "cuda")]
+    /// Verify VRAM with a quick 128 MiB test or an extended pattern suite
+    Memtest {
+        /// Extended test using 1–90% of free VRAM, with at least 512 MiB reserved
+        #[arg(long,value_parser=clap::value_parser!(u8).range(1..=90))]
+        percent_free: Option<u8>,
+        /// Timed seconds. Extended mode always finishes all six patterns at least once
+        #[arg(long, default_value = "30")]
+        duration: std::num::NonZeroU32,
+    },
+
+    #[cfg(feature = "cuda")]
+    /// Temporarily sweep power limits and recommend a setting
+    Optimize {
+        #[command(flatten)]
+        bench: BenchArgs,
+        #[arg(long, value_enum, default_value = "efficiency")]
+        target: OptimizeTarget,
+    },
+
     /// Monitor live NVIDIA Xid fault events until interrupted
     Events {
         /// Emit one JSON object per event
@@ -159,6 +187,13 @@ pub struct FanArgs {
 /// Fan subcommands
 #[derive(Subcommand, Debug)]
 pub enum FanCommands {
+    #[cfg(feature = "cuda")]
+    /// Measure cooling under CUDA load at temporary fan speeds
+    Calibrate {
+        /// Seconds per fan setting, excluding warmup
+        #[arg(long, default_value = "30")]
+        duration: std::num::NonZeroU32,
+    },
     /// Show current fan status
     Status,
 
@@ -446,6 +481,38 @@ pub fn generate_completions(shell: Shell) {
     let mut cmd = Cli::command();
     let name = cmd.get_name().to_string();
     clap_complete::generate(shell, &mut cmd, name, &mut std::io::stdout());
+}
+
+#[cfg(feature = "cuda")]
+#[derive(clap::Args, Debug)]
+pub struct BenchArgs {
+    /// Timed seconds per power setting, excluding warmup
+    #[arg(long, default_value = "10")]
+    pub duration: std::num::NonZeroU32,
+    #[arg(long = "type", value_enum, default_value = "compute")]
+    pub workload: WorkloadKind,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadKind {
+    Compute,
+    #[value(alias = "bandwidth")]
+    Memory,
+}
+
+#[cfg(feature = "cuda")]
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OptimizeTarget {
+    /// Highest measured throughput per watt
+    Efficiency,
+    /// Highest efficiency retaining at least 95% of baseline throughput
+    Performance,
+    /// Highest efficiency retaining at least 90% of baseline throughput
+    Balanced,
+    /// Lowest measured watts retaining at least 90% of baseline throughput
+    Quiet,
 }
 
 #[cfg(test)]

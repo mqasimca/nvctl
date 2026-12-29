@@ -185,6 +185,10 @@ impl NvctlGui {
         }
 
         let mut state = AppState::new();
+        #[cfg(feature = "cuda")]
+        {
+            state.benchmarks = views::benchmark::Benchmarks::open();
+        }
         state.gpus = gpus;
         state.sidebar_expanded = config.preferences.sidebar_expanded;
 
@@ -631,6 +635,32 @@ impl NvctlGui {
     /// Update application state based on a message
     pub fn update(&mut self, message: Message) -> Task<Message> {
         use crate::message::{FanControlMessage, PowerControlMessage, ProfileMessage};
+        #[cfg(feature = "cuda")]
+        if (self.state.optimization.busy()
+            || (!self.state.optimization.awaiting_power.is_empty()
+                && self
+                    .state
+                    .target_gpu_uuids()
+                    .iter()
+                    .any(|uuid| self.state.optimization.awaiting_power.contains(uuid))))
+            && matches!(
+                &message,
+                Message::ApplySettings
+                    | Message::ResetSettings
+                    | Message::BenchmarkStart(_)
+                    | Message::PowerControl(PowerControlMessage::ApplyLimit)
+                    | Message::Profile(
+                        ProfileMessage::Selected(_)
+                            | ProfileMessage::Apply
+                            | ProfileMessage::SaveCurrent(_)
+                    )
+            )
+        {
+            self.state.set_notification(Notification::warning(
+                "Wait for Optimization to finish and refresh GPU power readings",
+            ));
+            return Task::none();
+        }
         // Never publish readings taken before a user-initiated hardware change.
         if matches!(
             &message,
@@ -649,6 +679,50 @@ impl NvctlGui {
         }
 
         match message {
+            #[cfg(feature = "cuda")]
+            Message::ShutdownRequested => {
+                // Dropping the job cancels it and waits for cap restoration.
+                drop(std::mem::take(&mut self.state.optimization));
+                iced::exit()
+            }
+            #[cfg(feature = "cuda")]
+            Message::OptimizationPoll => {
+                if self
+                    .state
+                    .optimization
+                    .poll(&mut self.state.gpus, &mut self.state.benchmarks)
+                {
+                    self.last_mutation = Some(std::time::Instant::now());
+                    return self.update(Message::Tick(std::time::Instant::now()));
+                }
+                Task::none()
+            }
+            #[cfg(feature = "cuda")]
+            Message::Optimization(action) => {
+                if views::optimization::update(&mut self.state, action, &mut self.profile_service) {
+                    self.last_mutation = Some(std::time::Instant::now());
+                    return self.update(Message::Tick(std::time::Instant::now()));
+                }
+                Task::none()
+            }
+            #[cfg(feature = "cuda")]
+            Message::BenchmarkStart(kind) => {
+                let Some(gpu) = self.state.current_gpu() else {
+                    return Task::none();
+                };
+                let uuid = gpu.info.uuid.clone();
+                self.state.benchmarks.start(uuid, kind)
+            }
+            #[cfg(feature = "cuda")]
+            Message::BenchmarkStop => {
+                self.state.benchmarks.stop();
+                Task::none()
+            }
+            #[cfg(feature = "cuda")]
+            Message::BenchmarkDone(result) => {
+                self.state.benchmarks.finish(result);
+                Task::none()
+            }
             // Navigation
             Message::ViewChanged(view) => {
                 self.state.current_view = view;
@@ -721,6 +795,13 @@ impl NvctlGui {
                         return self.update(Message::RefreshGpus)
                     }
                     Ok(inventory) => {
+                        #[cfg(feature = "cuda")]
+                        for gpu in &inventory.gpus {
+                            self.state
+                                .optimization
+                                .awaiting_power
+                                .remove(&gpu.info.uuid);
+                        }
                         self.state.replace_gpus_preserving_selection(inventory.gpus);
                         self.state
                             .set_notification(Notification::success("GPU data refreshed"));
@@ -856,12 +937,20 @@ impl NvctlGui {
                     return Task::none();
                 };
                 if self.last_mutation.is_some_and(|time| time >= started) {
+                    #[cfg(feature = "cuda")]
+                    if self.state.optimization.awaiting_power.contains(&uuid) {
+                        return self.update(Message::Tick(std::time::Instant::now()));
+                    }
                     return Task::none();
                 }
                 if let Some(gpu) = self.state.gpus.iter_mut().find(|gpu| gpu.info.uuid == uuid) {
                     if gpu.last_update <= started {
                         match result {
-                            Ok(snapshot) => self.state.update_gpu_by_uuid(&uuid, *snapshot),
+                            Ok(snapshot) => {
+                                #[cfg(feature = "cuda")]
+                                self.state.optimization.awaiting_power.remove(&uuid);
+                                self.state.update_gpu_by_uuid(&uuid, *snapshot);
+                            }
                             Err(error) => {
                                 log::warn!("{error}");
                                 gpu.poll_failed = true;
@@ -1769,6 +1858,13 @@ impl NvctlGui {
                 };
                 self.state.confirmed_action = Some(confirmation.action.clone());
                 match confirmation.action {
+                    #[cfg(feature = "cuda")]
+                    PendingAction::Optimization(operation) => {
+                        self.state.confirmed_action = None;
+                        self.update(Message::Optimization(
+                            views::optimization::Action::Confirmed(operation),
+                        ))
+                    }
                     PendingAction::PowerLimit => self.update(Message::PowerControl(
                         crate::message::PowerControlMessage::ApplyLimit,
                     )),
@@ -2172,6 +2268,10 @@ impl NvctlGui {
             (View::FanControl, "Fan Control", colors::ACCENT_CYAN),
             (View::PowerControl, "Power", colors::ACCENT_CYAN),
             (View::ThermalControl, "Thermal", colors::ACCENT_CYAN),
+            #[cfg(feature = "cuda")]
+            (View::Benchmark, "Benchmark", colors::ACCENT_CYAN),
+            #[cfg(feature = "cuda")]
+            (View::Optimization, "Optimization", colors::ACCENT_CYAN),
             (View::Profiles, "Profiles", colors::ACCENT_CYAN),
         ];
 
@@ -2293,6 +2393,10 @@ impl NvctlGui {
                 View::FanControl => "FN",
                 View::PowerControl => "PW",
                 View::ThermalControl => "TH",
+                #[cfg(feature = "cuda")]
+                View::Benchmark => "BM",
+                #[cfg(feature = "cuda")]
+                View::Optimization => "OP",
                 View::Profiles => "PR",
                 View::Settings => "ST",
             };
@@ -2314,6 +2418,10 @@ impl NvctlGui {
             View::FanControl => views::view_fan_control(&self.state, &self.config),
             View::PowerControl => views::view_power_control(&self.state),
             View::ThermalControl => views::view_thermal_control(&self.state),
+            #[cfg(feature = "cuda")]
+            View::Benchmark => views::benchmark::view(&self.state),
+            #[cfg(feature = "cuda")]
+            View::Optimization => views::optimization::view(&self.state),
             View::Profiles => views::view_profiles(&self.state),
             View::Settings => views::view_settings(&self.state, &self.config),
         };
@@ -2389,6 +2497,11 @@ impl NvctlGui {
         &'a self,
         confirmation: &'a crate::state::Confirmation,
     ) -> Element<'a, Message> {
+        let confirm_label = match &confirmation.action {
+            #[cfg(feature = "cuda")]
+            PendingAction::Optimization(operation) => operation.label(),
+            _ => "Apply to all GPUs",
+        };
         let dialog = container(
             column![
                 text(&confirmation.title)
@@ -2402,7 +2515,7 @@ impl NvctlGui {
                         .on_press(Message::CancelPendingAction)
                         .padding([spacing::SM, spacing::MD]),
                     horizontal_space(),
-                    button(text("Apply to all GPUs").size(font_size::BASE))
+                    button(text(confirm_label).size(font_size::BASE))
                         .on_press(Message::ConfirmPendingAction)
                         .padding([spacing::SM, spacing::MD]),
                 ]
@@ -2458,6 +2571,14 @@ impl NvctlGui {
     /// Set up subscriptions
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            #[cfg(feature = "cuda")]
+            Subscription::run(shutdown_events),
+            #[cfg(feature = "cuda")]
+            if self.state.optimization.busy() {
+                iced::time::every(Duration::from_millis(250)).map(|_| Message::OptimizationPoll)
+            } else {
+                Subscription::none()
+            },
             // Poll GPU state at the configured interval.
             iced::time::every(Duration::from_millis(
                 self.config.preferences.poll_interval_ms,
@@ -2468,6 +2589,17 @@ impl NvctlGui {
             keyboard::on_key_press(handle_keyboard_shortcut),
         ])
     }
+}
+
+#[cfg(feature = "cuda")]
+fn shutdown_events() -> iced::futures::channel::mpsc::UnboundedReceiver<Message> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    if let Err(error) = ctrlc::set_handler(move || {
+        let _ = tx.unbounded_send(Message::ShutdownRequested);
+    }) {
+        log::error!("Failed to install shutdown handler: {error}");
+    }
+    rx
 }
 
 /// Handle keyboard shortcuts
@@ -2566,6 +2698,40 @@ mod tests {
             assert!(!app.state.gpus[0].poll_failed);
             assert!(app.pending_polls.is_empty());
         });
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn failed_sweep_requires_a_successful_new_power_reading() {
+        use nvctl::{mock::MockDevice, nvml::GpuDevice};
+        let mut app = NvctlGui::default();
+        let device = MockDevice::new(0);
+        let uuid = device.uuid().unwrap();
+        app.state
+            .gpus
+            .push(crate::state::GpuState::new(device.info().unwrap()));
+        app.state.optimization.awaiting_power.insert(uuid.clone());
+        app.pending_polls
+            .insert(uuid.clone(), std::time::Instant::now());
+        let _ = app.update(Message::PollFinished(uuid.clone(), Err("offline".into())));
+        assert!(app.state.optimization.awaiting_power.contains(&uuid));
+        let _ = app.update(Message::Profile(
+            crate::message::ProfileMessage::SaveCurrent("stale".into()),
+        ));
+        assert!(app
+            .state
+            .notification
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("refresh GPU power"));
+        app.pending_polls
+            .insert(uuid.clone(), std::time::Instant::now());
+        let _ = app.update(Message::PollFinished(
+            uuid.clone(),
+            GpuMonitor::poll_device(&device).map(Box::new),
+        ));
+        assert!(!app.state.optimization.awaiting_power.contains(&uuid));
     }
 
     #[test]

@@ -8,6 +8,10 @@ use thiserror::Error;
 /// Top-level application error type
 #[derive(Error, Debug)]
 pub enum AppError {
+    #[cfg(feature = "cuda")]
+    #[error("GPU workload error: {0}")]
+    Workload(String),
+
     /// Error from NVML operations
     #[error("NVML error: {0}")]
     Nvml(#[from] NvmlError),

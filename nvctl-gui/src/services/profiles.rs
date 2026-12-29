@@ -251,6 +251,40 @@ impl ProfileService {
         Ok(())
     }
 
+    /// Create a measured preset set without replacing profiles already on disk.
+    #[cfg(feature = "cuda")]
+    pub fn save_presets(&mut self, profiles: Vec<Profile>) -> Result<(), ProfileError> {
+        use std::io::Write;
+        self.ensure_dir()?;
+        let mut staged = Vec::new();
+        for profile in &profiles {
+            Self::validate_profile(profile)?;
+            let path = self.profile_path(&profile.name);
+            if self.exists(&profile.name) || path.try_exists()? {
+                return Err(ProfileError::AlreadyExists(profile.name.clone()));
+            }
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.profiles_dir)?;
+            tmp.write_all(toml::to_string_pretty(profile)?.as_bytes())?;
+            staged.push((tmp, path));
+        }
+        let mut created: Vec<PathBuf> = Vec::new();
+        for (tmp, path) in staged {
+            if let Err(error) = tmp.persist_noclobber(&path) {
+                for saved in created {
+                    if let Err(e) = fs::remove_file(&saved) {
+                        log::error!("Failed to roll back preset {}: {e}", saved.display());
+                    }
+                }
+                return Err(error.error.into());
+            }
+            created.push(path);
+        }
+        for profile in profiles {
+            self.profiles.insert(profile.name.clone(), profile);
+        }
+        Ok(())
+    }
+
     /// Delete a profile
     pub fn delete(&mut self, name: &str) -> Result<(), ProfileError> {
         if !self.profiles.contains_key(name) {
@@ -485,6 +519,46 @@ mod tests {
             profiles: HashMap::new(),
             active_profile: None,
         }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn save_presets_preserves_existing_profiles_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut service = service_in(dir.path());
+        let make = |name: &str| {
+            Profile::new(name).with_gpu_settings(
+                "GPU-A",
+                GpuSettings::new().with_power_limit(nvctl::domain::PowerLimit::from_watts(250)),
+            )
+        };
+        service.save(Profile::new("existing")).unwrap();
+        assert!(service
+            .save_presets(vec![make("new"), make("existing")])
+            .is_err());
+        assert!(!service.profile_path("new").exists());
+        service
+            .save_presets(
+                ["Quiet", "Performance", "Balanced", "Efficiency"]
+                    .into_iter()
+                    .map(make)
+                    .collect(),
+            )
+            .unwrap();
+        service.load_all().unwrap();
+        assert_eq!(service.count(), 5);
+        assert!(service.get("existing").unwrap().gpu_settings.is_empty());
+        assert_eq!(
+            service
+                .get("Quiet")
+                .unwrap()
+                .settings_for("GPU-A")
+                .unwrap()
+                .power_limit
+                .unwrap()
+                .as_milliwatts(),
+            250000
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub enum MutationLockError {
 }
 
 /// Holds exclusive advisory locks for a sorted set of stable GPU UUIDs.
+#[derive(Debug)]
 pub struct GpuMutationGuard {
     files: Vec<File>,
     #[cfg(target_os = "linux")]

@@ -32,3 +32,9 @@ pub use selection::GpuSelector;
 pub use thermal::run_thermal;
 
 pub mod watch;
+
+#[cfg(feature = "cuda")]
+pub mod benchmark;
+
+#[cfg(feature = "cuda")]
+pub mod diagnostics;

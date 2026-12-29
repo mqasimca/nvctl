@@ -63,7 +63,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --features mock --locked -- -D warnings
 
       - name: Build CLI
         run: cargo build --verbose --locked --bin nvctl
@@ -72,7 +72,10 @@ jobs:
         run: cargo build --verbose --locked --bin nvctl-gui --package nvctl-gui
 
       - name: Run tests
-        run: cargo test --workspace --all-features --locked --verbose
+        run: cargo test --workspace --features mock --locked --verbose
+
+      - name: Verify packages together before publication
+        run: cargo package -p nvctl-cuda -p nvctl --locked
 
       - name: Build release (test)
         run: cargo build --workspace --release --locked
@@ -104,10 +107,38 @@ jobs:
           sudo ln -sf /usr/lib/x86_64-linux-gnu/stubs/libnvidia-ml.so.1 /usr/lib/x86_64-linux-gnu/libnvidia-ml.so
 
       - name: Build documentation
-        run: cargo doc --workspace --no-deps --all-features --locked
+        run: cargo doc --workspace --no-deps --features mock --locked
 
       - name: Upload documentation
         uses: actions/upload-artifact@v4
         with:
           name: documentation
           path: target/doc
+
+  cuda:
+    name: CUDA builds and tests
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:13.0.2-devel-ubuntu24.04
+    env:
+      CUDA_HOME: /usr/local/cuda
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential curl ca-certificates git \
+            pkg-config libclang-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: make check-cuda
+
+  kernels:
+    name: Verify CUDA kernels
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly-2026-12-29 --profile minimal --target nvptx64-nvidia-cuda
+      - run: make check-ptx
